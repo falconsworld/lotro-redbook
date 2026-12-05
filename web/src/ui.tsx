@@ -73,8 +73,12 @@ export function Checkbox({ checked, onChange, disabled, label, title }:
   );
 }
 
-export function Dialog({ open, onClose, title, description, children, footer }:
-  { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode }) {
+const DIALOG_WIDTH = { md: 'max-w-lg', lg: 'max-w-3xl', xl: 'max-w-5xl' };
+
+/** A modal window. `closeOnBackdrop` false keeps a stray click outside from closing it (Esc, X and Cancel still do). */
+export function Dialog({ open, onClose, title, description, children, footer, size = 'md', closeOnBackdrop = true }:
+  { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode;
+    size?: keyof typeof DIALOG_WIDTH; closeOnBackdrop?: boolean }) {
   useEffect(() => {
     if (!open) return;
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -83,8 +87,8 @@ export function Dialog({ open, onClose, title, description, children, footer }:
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="anim-fade fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onMouseDown={onClose}>
-      <div className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-xl border bg-card shadow-2xl" onMouseDown={(e) => e.stopPropagation()}>
+    <div className="anim-fade fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onMouseDown={closeOnBackdrop ? onClose : undefined}>
+      <div className={cn('flex max-h-[90vh] w-full flex-col rounded-xl border bg-card shadow-2xl', DIALOG_WIDTH[size])} onMouseDown={(e) => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-4 px-5 pt-5 pb-3">
           <div>
             <h2 className="text-lg font-semibold">{title}</h2>

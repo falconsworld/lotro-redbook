@@ -1,24 +1,78 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Copy, FileUp, Import, Waypoints, XCircle } from 'lucide-react';
-import { api, cn } from '../lib';
-import { Badge, Button, Card } from '../ui';
+import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
+import { AlertTriangle, ArrowRight, CheckCircle2, Copy, FileUp, Import, Waypoints, XCircle, type LucideIcon } from 'lucide-react';
+import { api, ago, cn } from '../lib';
+import { Badge, Button, Card, Dialog } from '../ui';
+import type { Me } from '../App';
 import type { Check, Result, TravelData } from '../lotro/travel';
 
 const GAME_DIR = 'C:\\Program Files (x86)\\StandingStoneGames\\The Lord of the Rings Online';
 
 interface Current { npcs: { id: number; name: string | null; locationId: number | null; webId: number }[]; routes: { webId: number }[]; locations: { id: number; name: string }[] }
+interface ImporterProps { onClose: () => void }
 
-export default function Importers() {
+/**
+ * Every importer, one card each. A new importer adds a line here: its card text, the permission that shows it, and the
+ * component that runs inside its dialog. `lastRun` says when its data was last imported, if that's known.
+ */
+const IMPORTERS: {
+  key: string; icon: LucideIcon; name: string; description: string; reads: string[]; perm: string;
+  lastRun?: () => Promise<string | null>; component: ComponentType<ImporterProps>;
+}[] = [
+  {
+    key: 'stable-masters', icon: Waypoints, name: 'Stable-masters',
+    description: 'Every stable-master, dock-master and travel NPC, the place each stands, and every destination with its cost and level.',
+    reads: ['client_gamelogic.dat', 'client_local_English.dat'], perm: 'stablemasters.import',
+    lastRun: async () => (await api<{ source: { importedAt: string } | null }>('/travel')).source?.importedAt ?? null,
+    component: StableMasterImporter,
+  },
+];
+
+export default function Importers({ me }: { me: Me }) {
+  const list = IMPORTERS.filter((i) => me.permissions.includes(i.perm));
+  const [open, setOpen] = useState<string | null>(null);
+  const [lastRun, setLastRun] = useState<Record<string, string | null>>({});
+  const active = list.find((i) => i.key === open);
+
+  const refresh = () => {
+    for (const i of list) i.lastRun?.().then((d) => setLastRun((m) => ({ ...m, [i.key]: d })), () => {});
+  };
+  useEffect(refresh, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   return (
     <div className="anim-fade mx-auto max-w-4xl">
       <h1 className="flex items-center gap-2 font-serif text-3xl font-semibold tracking-tight"><Import className="size-7 text-gold" />Importers</h1>
-      <p className="mt-1 text-muted-foreground">Fill the Red Book from the game's own data files.</p>
-      <StableMasterImporter />
+      <p className="mt-1 text-muted-foreground">
+        Fill the Red Book from the game's own data files. Pick an importer: your browser reads the files on this computer,
+        checks them, and shows what will change before anything is saved. The game files are never changed.
+      </p>
+
+      <div className="mt-8 grid gap-4 sm:grid-cols-2">
+        {list.map((i) => (
+          <button key={i.key} onClick={() => setOpen(i.key)}
+            className="group cursor-pointer rounded-xl border bg-card p-5 text-left shadow-sm transition-colors hover:border-gold/60 hover:bg-muted/30 focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none">
+            <div className="flex items-start justify-between">
+              <i.icon className="size-5 text-gold" />
+              <ArrowRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+            </div>
+            <h2 className="mt-3 font-semibold">{i.name}</h2>
+            <p className="mt-1 text-sm text-muted-foreground">{i.description}</p>
+            <div className="mt-4 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              {i.reads.map((f) => <code key={f} className="rounded bg-muted px-1.5 py-0.5">{f}</code>)}
+            </div>
+            <p className="mt-3 text-xs text-muted-foreground">
+              {i.key in lastRun ? (lastRun[i.key] ? `Last imported ${ago(lastRun[i.key])}` : 'Not imported yet') : '\u00a0'}
+            </p>
+          </button>
+        ))}
+      </div>
+      {!list.length && <Card className="mt-8 p-6 text-sm text-muted-foreground">You don't have permission to use any importer.</Card>}
+
+      {active && <active.component onClose={() => { setOpen(null); refresh(); }} />}
     </div>
   );
 }
 
-function StableMasterImporter() {
+function StableMasterImporter({ onClose }: ImporterProps) {
   const [files, setFiles] = useState<File[]>([]);
   const [progress, setProgress] = useState<{ phase: string; fraction: number } | null>(null);
   const [result, setResult] = useState<Result | null>(null);
@@ -29,6 +83,7 @@ function StableMasterImporter() {
   const worker = useRef<Worker | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
+  // Closing the dialog (or leaving the page) stops any read still running.
   useEffect(() => () => worker.current?.terminate(), []);
 
   function choose(list: FileList | null) {
@@ -53,6 +108,12 @@ function StableMasterImporter() {
     api<Current>('/travel').then(setCurrent, () => setCurrent(null));
   }
 
+  function stopCheck() {
+    worker.current?.terminate();
+    worker.current = null;
+    setProgress(null);
+  }
+
   async function doImport() {
     if (!result?.data) return;
     setImporting(true); setError(null);
@@ -67,21 +128,29 @@ function StableMasterImporter() {
 
   const failed = result?.checks.some((c) => c.status === 'fail');
   const busy = !!progress;
+  // While the import is being saved it can't be stopped halfway, so Cancel waits for it.
+  const close = () => { if (!importing) onClose(); };
 
   return (
-    <Card className="mt-6">
-      <div className="flex items-start gap-3 border-b px-5 py-4">
-        <Waypoints className="mt-0.5 size-5 text-gold" />
-        <div>
-          <h2 className="font-semibold">Import stable-masters from LOTRO data files</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Reads every stable-master, dock-master and travel NPC, the place each stands and each destination with its cost,
-            and replaces the Red Book's travel data with it.
-          </p>
-        </div>
-      </div>
-
-      <div className="grid gap-5 px-5 py-5">
+    <Dialog open onClose={close} size="lg" closeOnBackdrop={false}
+      title={<span className="flex items-center gap-2"><Waypoints className="size-5 text-gold" />Import stable-masters from LOTRO data files</span>}
+      description="Reads every stable-master, dock-master and travel NPC, the place each stands and each destination with its cost, then updates the Red Book's travel data to match."
+      footer={
+        <>
+          {failed && <span className="mr-auto text-sm text-destructive">Fix the failed checks before importing.</span>}
+          {!failed && result?.data && !imported && <span className="mr-auto text-sm text-muted-foreground">Adds new records, updates changed ones and removes ones the game no longer has.</span>}
+          {busy && <span className="mr-auto text-sm text-muted-foreground">Cancel stops reading the files.</span>}
+          {imported
+            ? <Button onClick={onClose}>Done</Button>
+            : <>
+                <Button variant="outline" onClick={busy ? () => { stopCheck(); onClose(); } : close} disabled={importing}>Cancel</Button>
+                {result
+                  ? <Button onClick={doImport} disabled={!!failed || !result.data || importing} loading={importing}><Import className="size-4" />Import</Button>
+                  : <Button onClick={check} disabled={files.length !== 2 || busy} loading={busy}>Check files</Button>}
+              </>}
+        </>
+      }>
+      <div className="grid gap-5">
         <ol className="grid gap-3 text-sm">
           <li>
             <span className="font-medium">1. Choose both data files</span> from your LOTRO folder:{' '}
@@ -99,8 +168,7 @@ function StableMasterImporter() {
 
         <div className="flex flex-wrap items-center gap-3">
           <input ref={input} type="file" multiple accept=".dat" className="hidden" onChange={(e) => choose(e.target.files)} />
-          <Button variant="outline" onClick={() => input.current?.click()} disabled={busy}><FileUp className="size-4" />Choose files</Button>
-          <Button onClick={check} disabled={files.length === 0 || busy} loading={busy}>Check files</Button>
+          <Button variant="outline" onClick={() => input.current?.click()} disabled={busy || importing}><FileUp className="size-4" />Choose files</Button>
           {files.length > 0 && (
             <span className="text-sm text-muted-foreground">
               {files.map((f) => `${f.name} (${(f.size / 2 ** 30).toFixed(2)} GB)`).join(', ')}
@@ -120,17 +188,9 @@ function StableMasterImporter() {
 
         {result && <Checks checks={result.checks} />}
         {result?.data && <Preview data={result.data} current={current} />}
-
-        {result && (
-          <div className="flex flex-wrap items-center gap-3 border-t pt-4">
-            <Button onClick={doImport} disabled={!!failed || !result.data || importing || !!imported} loading={importing}><Import className="size-4" />Import</Button>
-            {failed && <span className="text-sm text-destructive">Fix the failed checks before importing.</span>}
-            {!failed && result.data && !imported && <span className="text-sm text-muted-foreground">Replaces all travel data in the Red Book.</span>}
-            {imported && <span className="text-sm text-success">{imported} <a href="#/stable-masters" className="underline">Open Stable-masters</a></span>}
-          </div>
-        )}
+        {imported && <p className="rounded-lg border border-success/30 bg-success/10 px-3 py-2.5 text-sm text-success">{imported} <a href="#/stable-masters" className="underline">Open Stable-masters</a></p>}
       </div>
-    </Card>
+    </Dialog>
   );
 }
 

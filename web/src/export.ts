@@ -56,7 +56,7 @@ export function luaValue(v: LuaValue, indent = ''): string {
     if (items.every((x) => typeof x !== 'object') && items.length <= 12) return `{ ${items.map((x) => luaValue(x)).join(', ')} }`;
     return `{\n${items.map((x) => `${inner}${luaValue(x, inner)},`).join('\n')}\n${indent}}`;
   }
-  const entries = Object.entries(v).filter(([, x]) => !isEmpty(x));
+  const entries = Object.entries(v as Record<string, LuaValue>).filter(([, x]) => !isEmpty(x));
   if (!entries.length) return '{}';
   return `{\n${entries.map(([k, x]) => `${inner}[${luaString(k)}] = ${luaValue(x, inner)},`).join('\n')}\n${indent}}`;
 }

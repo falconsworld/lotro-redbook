@@ -31,12 +31,13 @@ const LOG_PERMS = ['logs.data', 'logs.users', 'logs.signins'];
 
 // New sections of the book get a line here and a case in Shell's page switch. A section with `perms` shows only to
 // users who have at least one of them.
-const NAV: { to: string; label: string; icon: LucideIcon; perms?: string[] }[] = [
-  { to: '/', label: 'Welcome', icon: BookOpen },
-  { to: '/stable-masters', label: 'Stable-masters', icon: Waypoints, perms: ['stablemasters.view'] },
-  { to: '/importers', label: 'Importers', icon: Import, perms: ['stablemasters.import'] },
-  { to: '/user-maintenance', label: 'User Maintenance', icon: Users, perms: USER_PERMS },
-  { to: '/activity', label: 'Activity log', icon: ScrollText, perms: LOG_PERMS },
+export interface Section { to: string; label: string; icon: LucideIcon; description: string; perms?: string[] }
+const NAV: Section[] = [
+  { to: '/', label: 'Welcome', icon: BookOpen, description: 'What the Red Book is.' },
+  { to: '/stable-masters', label: 'Stable-masters', icon: Waypoints, perms: ['stablemasters.view'], description: 'Every stable-master and travel NPC, where they stand, and where they can send you. Export for plugins.' },
+  { to: '/importers', label: 'Importers', icon: Import, perms: ['stablemasters.import'], description: "Fill the Red Book from the game's own data files." },
+  { to: '/user-maintenance', label: 'User Maintenance', icon: Users, perms: USER_PERMS, description: 'Add users and choose exactly what each one can do.' },
+  { to: '/activity', label: 'Activity log', icon: ScrollText, perms: LOG_PERMS, description: 'Every change to the Red Book and who made it.' },
 ];
 const OLD_ROUTES: Record<string, string> = { '/admin': '/user-maintenance' };
 
@@ -93,8 +94,8 @@ function Shell({ user, version, onSignOut }: { user: Me; version: string; onSign
           {page === '/user-maintenance' ? <UserMaintenance me={user} />
             : page === '/activity' ? <Activity />
             : page === '/stable-masters' ? <Travel me={user} />
-            : page === '/importers' ? <Importers />
-            : <Welcome username={user.username} />}
+            : page === '/importers' ? <Importers me={user} />
+            : <Welcome username={user.username} sections={nav.filter((n) => n.to !== '/')} go={go} />}
         </main>
       </div>
     </div>

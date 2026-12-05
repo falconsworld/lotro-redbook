@@ -124,7 +124,7 @@ export default function Activity() {
 function EventRow({ e, n, isOpen, onToggle, onRecord }: { e: Event; n: number; isOpen: boolean; onToggle: () => void; onRecord: (rb: string) => void }) {
   return (
     <>
-      <tr onClick={n ? onToggle : undefined} className={cn('border-b', n && 'cursor-pointer hover:bg-muted/40', isOpen && 'bg-muted/40')}>
+      <tr onClick={n ? onToggle : undefined} className={cn('border-b', n > 0 && 'cursor-pointer hover:bg-muted/40', isOpen && 'bg-muted/40')}>
         <td className="pl-3 text-muted-foreground">{n ? (isOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />) : null}</td>
         <td className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-muted-foreground">{e.rbId}</td>
         <td className="px-3 py-2.5 whitespace-nowrap" title={when(e.at)}>
