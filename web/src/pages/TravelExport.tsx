@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib';
 import { Button, Checkbox, Dialog } from '../ui';
-import { luaExport, saveFile, type ExportColumn } from '../export';
+import { luaExport, saveFile, type Encoding, type ExportColumn } from '../export';
 
 export interface ExportLocation { id: number; rbId: string; name: string; swift: boolean }
 export interface ExportNpc { id: number; rbId: string; name: string | null; title: string | null; kind: string; locationId: number | null; webId: number; mustBeDiscovered: boolean; importedAt: string }
@@ -40,6 +40,7 @@ export default function TravelExport({ open, onClose, username, shown, all, ctx,
   const cols = columns(ctx);
   const [chosen, setChosen] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(STORE) ?? '') as string[]; } catch { return DEFAULT; } });
   const [scope, setScope] = useState<'shown' | 'all'>('shown');
+  const [encoding, setEncoding] = useState<Encoding>(() => (localStorage.getItem(STORE + '-encoding') === 'table' ? 'table' : 'packed'));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { if (open) { setError(null); setScope('shown'); } }, [open]);
@@ -56,13 +57,13 @@ export default function TravelExport({ open, onClose, username, shown, all, ctx,
     setBusy(true); setError(null);
     try {
       const text = luaExport({
-        tableName: 'StableMasters', title: 'Stable-masters', exportedBy: username, columns: picked, rows, rbId: (n) => n.rbId,
+        tableName: 'StableMasters', title: 'Stable-masters', exportedBy: username, columns: picked, rows, rbId: (n) => n.rbId, encoding,
         meta: { gameDataDate, rowsExported: scope === 'shown' ? `shown on the page (${kindLabel})` : 'all travel NPCs' },
       });
       const file = `RedBook_StableMasters_${new Date().toISOString().slice(0, 10)}.lua`;
       if (!(await saveFile(text, file))) { setBusy(false); return; }
       // Exports go in the Activity log too.
-      await api('/travel/export', { body: { rows: rows.length, columns: picked.map((c) => c.key), file } }).catch(() => {});
+      await api('/travel/export', { body: { rows: rows.length, columns: picked.map((c) => c.key), file, encoding } }).catch(() => {});
       onClose();
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   }
@@ -77,6 +78,17 @@ export default function TravelExport({ open, onClose, username, shown, all, ctx,
           {([['shown', `The ${shown.length.toLocaleString()} shown on the page (${kindLabel}${searched ? ', with your search' : ''})`], ['all', `All ${all.length.toLocaleString()} travel NPCs`]] as const).map(([k, label]) => (
             <label key={k} className="flex cursor-pointer items-center gap-2 text-sm">
               <input type="radio" name="export-scope" checked={scope === k} onChange={() => setScope(k)} className="accent-[var(--primary)]" />{label}
+            </label>
+          ))}
+        </div>
+        <div className="grid gap-1.5">
+          <span className="text-sm font-medium">Format</span>
+          {([['packed', 'Compact: one string per row', 'About 3 to 4 times smaller. The file includes the decoder; plugins call get(rbId) to read a row.'],
+             ['table', 'Readable: one Lua table per row', 'Bigger, but easy to read and check by eye. Plugins read rows the same way, with get(rbId).']] as const).map(([k, label, hint]) => (
+            <label key={k} className="flex cursor-pointer items-start gap-2 text-sm">
+              <input type="radio" name="export-encoding" checked={encoding === k} className="mt-1 accent-[var(--primary)]"
+                onChange={() => { setEncoding(k); try { localStorage.setItem(STORE + '-encoding', k); } catch {} }} />
+              <span><span className="block">{label}</span><span className="block text-xs text-muted-foreground">{hint}</span></span>
             </label>
           ))}
         </div>

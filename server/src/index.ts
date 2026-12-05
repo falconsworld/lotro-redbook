@@ -242,11 +242,12 @@ app.get('/api/travel', { preHandler: requirePermission('stablemasters.view') }, 
 });
 
 // Stable-masters page: the browser builds the export file; this records it in the Activity log.
-app.post<{ Body: { rows?: number; columns?: string[]; file?: string } }>('/api/travel/export', { preHandler: requirePermission('stablemasters.export') }, async (req) => {
+app.post<{ Body: { rows?: number; columns?: string[]; file?: string; encoding?: string } }>('/api/travel/export', { preHandler: requirePermission('stablemasters.export') }, async (req) => {
   const rows = Math.max(0, Number(req.body?.rows) || 0);
   const columns = (Array.isArray(req.body?.columns) ? req.body.columns : []).map(String).slice(0, 50);
   const file = String(req.body?.file ?? '').slice(0, 200);
-  await logged(db, actor(req), 'data.export', `Exported ${rows.toLocaleString('en')} stable-masters to ${file || 'a Lua file'}`, async () => {}, { rows, columns, file });
+  const encoding = req.body?.encoding === 'table' ? 'table' : 'packed';
+  await logged(db, actor(req), 'data.export', `Exported ${rows.toLocaleString('en')} stable-masters to ${file || 'a Lua file'}`, async () => {}, { rows, columns, file, encoding });
   return { ok: true };
 });
 

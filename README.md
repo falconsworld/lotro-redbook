@@ -30,33 +30,54 @@ one, it loads it into the `travel_locations`, `travel_npcs` and `travel_routes` 
 
 ## Export for Lua plugins
 
-On **Stable-masters**, **Export** (needs **Export stable-masters**) lets you pick the rows (the ones shown, or all) and
-the columns. The RB number is always included. You then choose where to save in the save dialog (Chrome and Edge;
-other browsers download the file). The export goes in the Activity log.
+On **Stable-masters**, **Export** (needs **Export stable-masters**) lets you pick:
+- the rows: the ones shown, or all of them
+- the columns: the RB number is always included
+- the format
 
-The file is the Red Book's standard export, the same for every table, and loads in LOTRO's Lua 5.1:
+You then choose where to save in the save dialog (Chrome and Edge; other browsers download the file). The export goes
+in the Activity log.
+
+The file is the Red Book's standard export, the same for every table, and loads in LOTRO's Lua 5.1. It comes in two
+formats:
+
+- **Compact** (the default): each row is one string, about 4 times smaller. Fields are split by `|`, and list items by
+  `;` with their fields split by `,`. These characters, and `%`, are written as `%7C`, `%3B`, `%2C` and `%25` inside
+  values. The file includes the decoder.
+- **Readable:** each row is a normal Lua table, for checking by eye.
+
+A plugin reads either format the same way:
+
+```lua
+-- import "You.YourPlugin.RedBook_StableMasters"   (or: local data = dofile("RedBook_StableMasters.lua"))
+local sm = RedBook.StableMasters
+local row = sm.get("RB000801")          -- a table: row.npcName, row.location, row.destinations[1].costCopper ...
+for _, rb in ipairs(sm.order) do        -- every row, in the order the page listed them
+  local r = sm.get(rb)
+end
+```
+
+What's in the file:
 
 ```lua
 local data = {
-  ["format"] = "LOTRO Red Book export", ["formatVersion"] = 1, ["table"] = "StableMasters",
-  ["exportedAt"] = "2026-12-05T20:09:34Z", ["exportedBy"] = "sean", ["gameDataDate"] = "2026-12-04",
+  ["format"] = "LOTRO Red Book export", ["formatVersion"] = 2, ["encoding"] = "packed",   -- or "table"
+  ["table"] = "StableMasters", ["exportedAt"] = "2026-12-05T20:09:34Z", ["exportedBy"] = "sean",
   ["columns"] = { "rbId", "npcName", "location", "destinations" },
+  ["types"] = { "s", "s", "s", "l" },           -- s text, n number, b boolean (1/0), l list of records
+  ["sub"] = { ["destinations"] = { ["columns"] = { "rbId", "name", "costCopper" }, ["types"] = { "s", "s", "n" } } },
   ["count"] = 449,
-  ["order"] = { "RB000779", "RB000780", ... },          -- RB numbers in the order the page listed them
+  ["order"] = { "RB000779", "RB000780", ... },
   ["rows"] = {
-    ["RB000801"] = { ["rbId"] = "RB000801", ["npcName"] = "Breglobor", ["location"] = "Thorenhad",
-                     ["destinations"] = { { ["rbId"] = "RB001512", ["name"] = "Tham Lumren", ["costCopper"] = 1500 }, ... } },
+    ["RB000801"] = "RB000801|Breglobor|Thorenhad|RB001512,Tham Lumren,1500;RB001513,Tham Lumren - Swift,2500",
   },
 }
-RedBook = RedBook or {}
-RedBook.StableMasters = data
-return data
+-- then data.decode / data.get, and: RedBook.StableMasters = data; return data
 ```
 
-A plugin can `import` the file (then use `RedBook.StableMasters`) or `dofile` it (it returns the table). Look rows up
-by RB number with `data.rows["RB000801"]`, or walk `data.order` for the page's order. Empty values are left out, since
-Lua tables can't hold nil. The file is plain ASCII: accented letters are written as Lua byte escapes (`\195\173`
-for í), so they load the same in any editor. The writer is `web/src/export.ts`; a new table's export reuses it.
+Rows are decoded only when `get` asks for them, so loading stays fast. Empty values are left out, since Lua tables can't
+hold nil. The file is plain ASCII: accented letters are written as Lua byte escapes (`\195\173` for í), so they load the same
+in any editor. The writer is `web/src/export.ts`; a new table's export reuses it.
 
 ## Red Book numbers
 
