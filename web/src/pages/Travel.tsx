@@ -4,7 +4,7 @@ import { api, ago, cn } from '../lib';
 import { Badge, Card, Input } from '../ui';
 
 interface Location { id: number; name: string; swift: boolean; allowPaperItems: boolean }
-interface Npc { id: number; name: string | null; title: string | null; kind: string; locationId: number | null; webId: number; mustBeDiscovered: boolean }
+interface Npc { id: number; name: string | null; title: string | null; kind: string; locationId: number | null; webId: number; mustBeDiscovered: boolean; importedAt: string }
 interface Route { webId: number; toId: number | null; name: string | null; cost: number | null; minLevel: number | null }
 interface TravelData {
   source: { importedAt: string; extractedAt?: string; gameDataDate?: string } | null;
@@ -26,6 +26,7 @@ export function money(copper: number | null): string {
   return [g && `${g}g`, s && `${s}s`, c && `${c}c`].filter(Boolean).join(' ');
 }
 
+const date = (d: string) => new Date(d).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 const hex = (id: number) => `0x${id.toString(16).toUpperCase()}`;
 
 export default function Travel() {
@@ -98,6 +99,7 @@ export default function Travel() {
               <th className="px-3 py-3 font-medium">Name</th>
               <th className="px-3 py-3 font-medium">Title</th>
               <th className="px-3 py-3 text-right font-medium">Destinations</th>
+              <th className="px-3 py-3 text-right font-medium">Imported</th>
             </tr>
           </thead>
           <tbody>
@@ -112,11 +114,12 @@ export default function Travel() {
                     <td className="px-3 py-2.5">{n.name ?? '-'}</td>
                     <td className="px-3 py-2.5 text-muted-foreground">{n.title ?? ''}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{routes.length}</td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap text-muted-foreground" title={new Date(n.importedAt).toLocaleString()}>{date(n.importedAt)}</td>
                   </tr>
                   {isOpen && (
                     <tr className="border-b bg-muted/20">
                       <td />
-                      <td colSpan={4} className="px-3 pt-2 pb-4">
+                      <td colSpan={5} className="px-3 pt-2 pb-4">
                         <div className="mb-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
                           <span>NPC {hex(n.id)}</span><span>Travel web {hex(n.webId)}</span>
                           {n.mustBeDiscovered && <Badge tone="gold">Must be discovered first</Badge>}

@@ -7,7 +7,7 @@ import fstatic from '@fastify/static';
 import { migrate, openDb } from './db.js';
 import { hashPassword, newToken, verifyPassword } from './passwords.js';
 import { ALL_PERMISSIONS, cleanPermissions, PERMISSIONS, type Permission } from './permissions.js';
-import { importTravel } from './seed.js';
+import { importTravel, replaceTravel, validateTravel, type TravelData } from './seed.js';
 
 /** The app's version, from server/package.json (next to dist/ in the image and in the repo). */
 const VERSION: string = (() => {
@@ -193,14 +193,26 @@ app.get('/api/travel', { preHandler: requirePermission('data.view') }, async () 
     "SELECT imported_at, details FROM data_imports WHERE source = 'travel'");
   return {
     source: imp ? { importedAt: imp.imported_at, ...imp.details } : null,
-    locations: await db.query('SELECT id, name, swift, allow_paper_items AS "allowPaperItems" FROM travel_locations'),
+    locations: await db.query('SELECT id, name, swift, allow_paper_items AS "allowPaperItems", imported_at AS "importedAt" FROM travel_locations'),
     npcs: await db.query(
-      `SELECT id, name, title, kind, location_id AS "locationId", web_id AS "webId", must_be_discovered AS "mustBeDiscovered"
+      `SELECT id, name, title, kind, location_id AS "locationId", web_id AS "webId", must_be_discovered AS "mustBeDiscovered",
+              imported_at AS "importedAt"
        FROM travel_npcs ORDER BY id`),
     routes: await db.query(
-      `SELECT web_id AS "webId", to_location_id AS "toId", name, cost_copper AS cost, min_level AS "minLevel"
+      `SELECT web_id AS "webId", to_location_id AS "toId", name, cost_copper AS cost, min_level AS "minLevel",
+              imported_at AS "importedAt"
        FROM travel_routes ORDER BY id`),
   };
+});
+
+// Importers page: replace the travel data with what the browser read from the game files (needs data.import).
+app.post('/api/travel/import', { preHandler: requirePermission('data.import'), bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
+  const body = req.body as TravelData & { source?: string };
+  const problems = validateTravel(body);
+  if (problems.length) return reply.code(400).send({ error: `The data didn't pass the server's checks: ${problems.join('; ')}` });
+  const details = await replaceTravel(db, body, { method: 'Importers page', importedBy: req.user!.username, files: String(body.source ?? '').slice(0, 200) });
+  app.log.info(`${req.user!.username} imported travel data: ${details.npcs} NPCs, ${details.routes} routes`);
+  return { ok: true, details };
 });
 
 // ---- Web UI -----------------------------------------------------------------

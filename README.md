@@ -3,14 +3,20 @@
 One standardized, central home for Lord of the Rings Online data. It's built the same way as Organizarr: a Fastify
 server, a React and Tailwind web UI, and its own Postgres database, all running in Docker.
 
-Right now it starts empty. It has accounts, a login page, a welcome page and an admin page. LOTRO data tables come next.
+It has accounts, a login page, a welcome page, an admin page, a **Stable-masters** page and an **Importers** page that reads data straight from your game files.
 
 ## Game data
 
 Data comes straight from a local LOTRO install. The readers in `tools/dat` only ever open the game's files to read;
 they never change them.
 
-**Stable-masters and travel routes:** run
+**Importers page (easiest):** anyone with **Import data** opens **Importers**, picks **Import stable-masters from LOTRO
+data file**, and chooses `client_gamelogic.dat` and `client_local_English.dat` from the LOTRO folder. The browser reads
+them (read-only; nothing is uploaded but the result), runs a list of checks that the files match what the reader
+understands, shows the counts and what changes against the current data, and imports only when you press **Import**.
+Every record shows the date it was imported.
+
+**Command line:** run
 
 ```sh
 cd tools/dat
@@ -18,8 +24,8 @@ python extract_travel.py "C:/Program Files (x86)/StandingStoneGames/The Lord of 
 ```
 
 It writes `server/seed/travel.json`: every stable-master, dock-master and other travel NPC, the place each stands, and
-each destination with its cost. That file stays on your PC (git ignores it). When a server is started next to one, it
-loads it into the `travel_locations`, `travel_npcs` and `travel_routes` tables whenever the file has changed. The
+each destination with its cost. That file stays on your PC (git ignores it). When a server is started next to a newer
+one, it loads it into the `travel_locations`, `travel_npcs` and `travel_routes` tables whenever the file has changed. The
 **Stable-masters** page shows the data to anyone with **View data**.
 
 ## Users and permissions
@@ -34,7 +40,8 @@ the sidebar, where they can:
 You can't remove your own admin access, turn off your own account or delete it, and at least one active user must always
 be able to manage users, so nobody gets locked out.
 
-The permissions are listed in `server/src/permissions.ts`: **View data**, **Add and edit data** and **Manage users**.
+The permissions are listed in `server/src/permissions.ts`: **View data**, **Add and edit data**, **Import data** and
+**Manage users**.
 Add a line there for a new one and it appears on the admin page. Protect a route with
 `{ preHandler: requirePermission('data.edit') }`.
 
@@ -72,7 +79,9 @@ http://localhost:5174.
 | `server/migrations/` | SQL files run once each, in order. Add `002_....sql` for the first LOTRO tables |
 | `web/src/App.tsx` | Sign-in gate and the app shell (sidebar, theme toggle, sign out). Add new pages to `NAV` |
 | `server/src/permissions.ts` | The list of permissions shown on the admin page |
-| `web/src/pages/` | `Login.tsx`, `Welcome.tsx` and `Admin.tsx` |
+| `web/src/pages/` | `Login.tsx`, `Welcome.tsx`, `Admin.tsx`, `Travel.tsx` and `Importers.tsx` |
+| `web/src/lotro/` | Read-only LOTRO `.dat` reader that runs in the browser (`dat.ts`, `props.ts`, `travel.ts`) |
+| `tools/dat/` | The same reader in Python, for the command line |
 
 ## API
 
@@ -88,5 +97,7 @@ http://localhost:5174.
 | POST | `/api/users` | `{ username, password, permissions }` (Manage users) |
 | PATCH | `/api/users/:id` | any of `{ username, password, permissions, disabled }` (Manage users) |
 | DELETE | `/api/users/:id` | (Manage users) |
+| GET | `/api/travel` | `{ source, locations, npcs, routes }` (View data) |
+| POST | `/api/travel/import` | `{ locations, masters, routes, ... }`: checks it, then replaces the travel data (Import data) |
 
 Everything else under `/api/` needs a signed-in session.

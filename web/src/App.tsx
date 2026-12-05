@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, LogOut, Moon, ShieldCheck, Sun, Waypoints, type LucideIcon } from 'lucide-react';
+import { BookOpen, Import, LogOut, Moon, ShieldCheck, Sun, Waypoints, type LucideIcon } from 'lucide-react';
 import { api, cn, useHashRoute } from './lib';
 import Login from './pages/Login';
 import Welcome from './pages/Welcome';
 import Admin from './pages/Admin';
 import Travel from './pages/Travel';
+import Importers from './pages/Importers';
 
 export interface Me { id: number; username: string; permissions: string[] }
 interface Auth { needsSetup: boolean; user: Me | null; version: string }
@@ -28,6 +29,7 @@ export default function App() {
 const NAV: { to: string; label: string; icon: LucideIcon; perm?: string }[] = [
   { to: '/', label: 'Welcome', icon: BookOpen },
   { to: '/stable-masters', label: 'Stable-masters', icon: Waypoints, perm: 'data.view' },
+  { to: '/importers', label: 'Importers', icon: Import, perm: 'data.import' },
   { to: '/admin', label: 'Admin', icon: ShieldCheck, perm: 'users.manage' },
 ];
 
@@ -81,7 +83,7 @@ function Shell({ user, version, onSignOut }: { user: Me; version: string; onSign
           </div>
         </header>
         <main className="flex-1 overflow-y-auto p-6 md:p-10">
-          {page === '/admin' ? <Admin me={user} /> : page === '/stable-masters' ? <Travel /> : <Welcome username={user.username} />}
+          {page === '/admin' ? <Admin me={user} /> : page === '/stable-masters' ? <Travel /> : page === '/importers' ? <Importers /> : <Welcome username={user.username} />}
         </main>
       </div>
     </div>

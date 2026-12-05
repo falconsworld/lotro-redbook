@@ -2,6 +2,7 @@
 export const PERMISSIONS = [
   { key: 'data.view', label: 'View data', description: 'Read everything in the Red Book.' },
   { key: 'data.edit', label: 'Add and edit data', description: 'Add, change and remove records.' },
+  { key: 'data.import', label: 'Import data', description: 'Open the Importers page and replace data with a fresh import from the game files.' },
   { key: 'users.manage', label: 'Manage users', description: 'Open the admin page: add users, set permissions, reset passwords.' },
 ] as const;
 
