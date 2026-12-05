@@ -1,11 +1,14 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { Pencil, Plus, Trash2, Users } from 'lucide-react';
+import { Check, Inbox, Pencil, Plus, Trash2, Users, X } from 'lucide-react';
 import { api, ago, cn } from '../lib';
 import { Badge, Button, Card, Checkbox, Dialog, Field, Input } from '../ui';
 import type { Me } from '../App';
 
 interface PermissionInfo { key: string; group: string; short: string; label: string; description: string }
-interface UserRow { id: number; rbId: string; username: string; permissions: string[]; disabled: boolean; created_at: string; last_login_at: string | null }
+interface UserRow {
+  id: number; rbId: string; username: string; permissions: string[]; disabled: boolean; created_at: string; last_login_at: string | null;
+  status?: string; requestNote?: string | null; requestedAt?: string | null;
+}
 
 /** Permissions in their groups, in the server's order. */
 function grouped(perms: PermissionInfo[]): [string, PermissionInfo[]][] {
@@ -18,7 +21,7 @@ function grouped(perms: PermissionInfo[]): [string, PermissionInfo[]][] {
  * Users and their permissions. Every action has its own permission, so what you see here depends on yours: ticking a
  * box (Set permissions) saves straight away; Add user, and each part of Edit, show only if you're allowed to use them.
  */
-export default function UserMaintenance({ me }: { me: Me }) {
+export default function UserMaintenance({ me, onRequestsChanged }: { me: Me; onRequestsChanged?: () => void }) {
   const has = (p: string) => me.permissions.includes(p);
   const [users, setUsers] = useState<UserRow[] | null>(null);
   const [perms, setPerms] = useState<PermissionInfo[]>([]);
@@ -26,14 +29,21 @@ export default function UserMaintenance({ me }: { me: Me }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<UserRow | null>(null);
+  const [requests, setRequests] = useState<UserRow[]>([]);
+  const [registration, setRegistration] = useState(true);
+  const [defaults, setDefaults] = useState<string[]>([]);
+  const [approving, setApproving] = useState<UserRow | null>(null);
   const groups = useMemo(() => grouped(perms), [perms]);
   const canEdit = ['users.rename', 'users.password', 'users.disable', 'users.delete'].some(has);
 
   const load = useCallback(async () => {
     try {
-      const r = await api<{ users: UserRow[]; permissions: PermissionInfo[] }>('/users');
+      const r = await api<{ users: UserRow[]; permissions: PermissionInfo[]; requests: UserRow[]; registration: boolean; defaultPermissions: string[] }>('/users');
       setUsers(r.users);
       setPerms(r.permissions);
+      setRequests(r.requests ?? []);
+      setRegistration(r.registration);
+      setDefaults(r.defaultPermissions ?? []);
       setError(null);
     } catch (e) { setError((e as Error).message); }
   }, []);
@@ -52,6 +62,23 @@ export default function UserMaintenance({ me }: { me: Me }) {
       setError((e as Error).message);
     }
   }
+  async function decline(u: UserRow) {
+    try {
+      await api(`/users/${u.id}/decline`, { method: 'POST' });
+      setRequests((l) => l.filter((x) => x.id !== u.id));
+      onRequestsChanged?.();
+      say(`Declined ${u.username}'s request`);
+    } catch (e) { setError((e as Error).message); void load(); }
+  }
+
+  async function setRequestsOpen(on: boolean) {
+    setRegistration(on);
+    try {
+      await api('/settings/registration', { method: 'PUT', body: { enabled: on } });
+      say(on ? 'Access requests are on' : 'Access requests are off');
+    } catch (e) { setRegistration(!on); setError((e as Error).message); }
+  }
+
   const toggle = (u: UserRow, key: string, on: boolean) => save(u, on ? [...u.permissions, key] : u.permissions.filter((p) => p !== key));
   /** Ticks or clears a whole group at once (keeping your own Set permissions). */
   const toggleGroup = (u: UserRow, list: PermissionInfo[], on: boolean) => {
@@ -74,6 +101,45 @@ export default function UserMaintenance({ me }: { me: Me }) {
       <div className="mt-4 min-h-6 text-sm" aria-live="polite">
         {error ? <span className="text-destructive">{error}</span> : notice && <span className="text-success">{notice}</span>}
       </div>
+
+      {has('users.approve') && (
+        <Card className="mt-2 mb-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5">
+            <h2 className="flex items-center gap-2 font-semibold">
+              <Inbox className="size-4 text-gold" />Access requests
+              {requests.length > 0 && <Badge tone="primary">{requests.length} waiting</Badge>}
+            </h2>
+            <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+              <Checkbox checked={registration} onChange={setRequestsOpen} label="Let people request access" />
+              Let people request access from the sign-in page
+            </label>
+          </div>
+          {requests.length ? (
+            <ul className="divide-y">
+              {requests.map((r) => (
+                <li key={r.id} className="flex flex-wrap items-start justify-between gap-3 px-5 py-3.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-medium">
+                      {r.username}
+                      <span className="font-mono text-xs font-normal text-muted-foreground">{r.rbId}</span>
+                      <span className="text-xs font-normal text-muted-foreground">asked {ago(r.requestedAt)}</span>
+                    </div>
+                    {r.requestNote && <p className="mt-1 text-sm whitespace-pre-wrap text-muted-foreground">{r.requestNote}</p>}
+                  </div>
+                  <div className="flex gap-2">
+                    <Button variant="outline" size="sm" onClick={() => decline(r)}><X className="size-3.5" />Decline</Button>
+                    <Button size="sm" onClick={() => setApproving(r)}><Check className="size-3.5" />Approve…</Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="px-5 py-4 text-sm text-muted-foreground">
+              {registration ? 'No requests waiting. New ones show up here.' : 'Requests are off: the sign-in page has no Request access link.'}
+            </p>
+          )}
+        </Card>
+      )}
 
       <Card className="mt-2 overflow-x-auto">
         <table className="w-full text-sm">
@@ -149,6 +215,16 @@ export default function UserMaintenance({ me }: { me: Me }) {
 
       <AddUser open={adding} groups={groups} canSetPermissions={has('users.permissions')} onClose={() => setAdding(false)}
         onAdded={(u) => { setUsers((l) => [...(l ?? []), u].sort((a, b) => a.username.localeCompare(b.username))); setAdding(false); say(`Added ${u.username}`); }} />
+      {approving && (
+        <ApproveRequest request={approving} groups={groups} defaults={defaults} canSetPermissions={has('users.permissions')} onClose={() => setApproving(null)}
+          onApproved={(u) => {
+            setRequests((l) => l.filter((x) => x.id !== u.id));
+            setUsers((l) => [...(l ?? []), u].sort((a, b) => a.username.localeCompare(b.username)));
+            setApproving(null);
+            onRequestsChanged?.();
+            say(`Approved ${u.username}`);
+          }} />
+      )}
       {editing && (
         <EditUser user={editing} self={editing.id === me.id} has={has} onClose={() => setEditing(null)}
           onSaved={(u) => { replace(u); setEditing(null); say(`Saved ${u.username}`); }}
@@ -296,6 +372,35 @@ function EditUser({ user, self, has, onClose, onSaved, onDeleted }:
         <p className="text-xs text-muted-foreground">Added {ago(user.created_at)}.</p>
         {error && <p className="text-sm text-destructive">{error}</p>}
       </form>
+    </Dialog>
+  );
+}
+
+function ApproveRequest({ request, groups, defaults, canSetPermissions, onClose, onApproved }: {
+  request: UserRow; groups: [string, PermissionInfo[]][]; defaults: string[]; canSetPermissions: boolean; onClose: () => void; onApproved: (u: UserRow) => void;
+}) {
+  const [chosen, setChosen] = useState<string[]>(defaults);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const label = (k: string) => groups.flatMap(([, l]) => l).find((p) => p.key === k)?.label ?? k;
+
+  async function approve() {
+    setBusy(true); setError(null);
+    try {
+      onApproved(await api<UserRow>(`/users/${request.id}/approve`, { body: canSetPermissions ? { permissions: chosen } : {} }));
+    } catch (e) { setError((e as Error).message); setBusy(false); }
+  }
+
+  return (
+    <Dialog open onClose={onClose} title={`Approve ${request.username}`} description={`${request.rbId}. They can sign in as soon as you approve.`}
+      footer={<><Button variant="outline" onClick={onClose}>Cancel</Button><Button loading={busy} onClick={approve}><Check className="size-4" />Approve</Button></>}>
+      <div className="grid gap-4">
+        {request.requestNote && <blockquote className="rounded-md border-l-2 border-gold/60 bg-muted/40 px-3 py-2 text-sm whitespace-pre-wrap">{request.requestNote}</blockquote>}
+        {canSetPermissions
+          ? <PermissionList groups={groups} value={chosen} onChange={setChosen} />
+          : <p className="text-sm text-muted-foreground">They'll start with: {defaults.map(label).join(', ') || 'no permissions'}. Someone with Set permissions can change that later.</p>}
+        {error && <p className="text-sm text-destructive">{error}</p>}
+      </div>
     </Dialog>
   );
 }

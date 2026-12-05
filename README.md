@@ -105,7 +105,7 @@ on **User Maintenance** (`server/src/permissions.ts`):
 | Group | Permissions |
 |---|---|
 | Stable-masters | View, Export, Import |
-| Users | See users, Add, Rename, Reset passwords, Turn accounts off and on, Delete, Set permissions |
+| Users | See users, Add, Approve access requests, Rename, Reset passwords, Turn accounts off and on, Delete, Set permissions |
 | Activity log | See data changes, See user changes, See sign-ins |
 
 A section shows only to users with at least one of its permissions, and each button only to those allowed to use it.
@@ -115,6 +115,19 @@ gets locked out.
 
 To add a permission, add a line to `server/src/permissions.ts` with its group, and protect the route with
 `{ preHandler: requirePermission('area.action') }`. To log what a route changes, wrap it in `logged(db, actor(req), ...)`.
+
+### Access requests
+
+People without an account can click **Request access** on the sign-in page. They choose a username and password and
+say who they are. The account waits, unable to sign in, until someone with **Approve access requests** approves it on
+User Maintenance (a badge on the menu shows how many are waiting). Approving with Set permissions lets you pick the
+permissions; otherwise the person starts with View stable-masters. Declining deletes the request and frees the
+username. The same card turns requests off, which hides the link and refuses new requests.
+
+Passwords, including those in requests, are stored only as salted scrypt hashes. They are never returned by the API or
+written to the Activity log. Spam protection: a hidden form field that bots fill in, at most 3 requests an hour from
+one address, and at most 100 waiting at once. Behind a Cloudflare tunnel the visitor's address comes from the
+`CF-Connecting-IP` header, so the sign-in limit and the Activity log see the real address rather than the tunnel's.
 
 ## Run it with Docker
 
@@ -160,15 +173,19 @@ http://localhost:5174.
 | Method | Path | |
 |---|---|---|
 | GET | `/api/health` | `{ ok, version }` (open) |
-| GET | `/api/auth/state` | `{ needsSetup, user, version }` (open) |
+| GET | `/api/auth/state` | `{ needsSetup, user, version, registration, pendingRequests }` (open) |
+| POST | `/api/auth/register` | `{ username, password, note }`: asks for an account (open, while requests are on) |
 | POST | `/api/auth/setup` | `{ username, password }`: creates the first account (only while there are none) |
 | POST | `/api/auth/login` | `{ username, password }`: sets the `redbook_session` cookie (30 days) |
 | POST | `/api/auth/logout` | |
 | POST | `/api/auth/password` | `{ current, next }` |
-| GET | `/api/users` | `{ users, permissions }` (any Users permission) |
+| GET | `/api/users` | `{ users, requests, registration, permissions }` (any Users permission; requests with Approve) |
 | POST | `/api/users` | `{ username, password, permissions }` (Add users; permissions only with Set permissions) |
 | PATCH | `/api/users/:id` | any of `{ username, password, disabled, permissions }` (Rename, Reset passwords, Turn off, Set permissions) |
 | DELETE | `/api/users/:id` | (Delete users) |
+| POST | `/api/users/:id/approve` | `{ permissions? }`: activates a request (Approve access requests) |
+| POST | `/api/users/:id/decline` | deletes a request (Approve access requests) |
+| PUT | `/api/settings/registration` | `{ enabled }`: turns access requests on or off (Approve access requests) |
 | GET | `/api/travel` | `{ source, locations, npcs, routes }` (View stable-masters) |
 | POST | `/api/travel/export` | `{ rows, columns, file }`: records an export in the Activity log (Export stable-masters) |
 | GET | `/api/logs` | `?kind=&who=&q=&before=`: events, newest first (Activity log permissions) |

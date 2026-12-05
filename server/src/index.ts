@@ -39,11 +39,22 @@ const requirePermission = (...perms: Permission[]) => async (req: FastifyRequest
   if (!perms.some((p) => can(req, p))) return reply.code(403).send(DENIED);
 };
 
+/**
+ * The visitor's IP address. Through the Cloudflare tunnel, Cloudflare puts the real address in CF-Connecting-IP and
+ * overwrites anything a visitor sends in it, so it can't be faked from outside. Without it (on the home network,
+ * through Traefik) the address comes from the proxy headers as before.
+ */
+const clientIp = (req: FastifyRequest): string => {
+  const cf = req.headers['cf-connecting-ip'];
+  const v = (Array.isArray(cf) ? cf[0] : cf)?.trim();
+  return v && /^[0-9a-fA-F:.]{3,45}$/.test(v) ? v : req.ip;
+};
+
 /** The signed-in user, as the activity log records them. */
-const actor = (req: FastifyRequest): Actor => ({ userId: req.user?.id ?? null, username: req.user?.username ?? 'anonymous', ip: req.ip });
+const actor = (req: FastifyRequest): Actor => ({ userId: req.user?.id ?? null, username: req.user?.username ?? 'anonymous', ip: clientIp(req) });
 
 // ---- Auth -------------------------------------------------------------------
-const OPEN = new Set(['/api/health', '/api/auth/state', '/api/auth/login', '/api/auth/setup']);
+const OPEN = new Set(['/api/health', '/api/auth/state', '/api/auth/login', '/api/auth/setup', '/api/auth/register']);
 
 app.addHook('onRequest', async (req, reply) => {
   const url = req.url.split('?')[0];
@@ -52,7 +63,7 @@ app.addHook('onRequest', async (req, reply) => {
   if (token) {
     const [u] = await db.query<User>(
       `SELECT u.id, u.username, u.permissions FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.token = $1 AND s.expires_at > now() AND NOT u.disabled`, [token]);
+       WHERE s.token = $1 AND s.expires_at > now() AND NOT u.disabled AND u.status = 'active'`, [token]);
     if (u) req.user = u;
   }
   if (!req.user && !OPEN.has(url)) return reply.code(401).send({ error: 'Sign in first' });
@@ -67,7 +78,18 @@ async function startSession(reply: FastifyReply, userId: number) {
 const userCount = async () => (await db.query<{ n: number }>('SELECT count(*)::int AS n FROM users'))[0].n;
 
 app.get('/api/health', async () => ({ ok: true, version: VERSION }));
-app.get('/api/auth/state', async (req) => ({ needsSetup: (await userCount()) === 0, user: req.user ?? null, version: VERSION }));
+/** Whether people may ask for an account from the sign-in page. */
+const registrationOpen = async () => {
+  const [r] = await db.query<{ value: { enabled?: boolean } }>("SELECT value FROM app_settings WHERE key = 'registration'");
+  return r?.value?.enabled !== false;
+};
+const pendingCount = async () => (await db.query<{ n: number }>("SELECT count(*)::int AS n FROM users WHERE status = 'pending'"))[0].n;
+
+app.get('/api/auth/state', async (req) => ({
+  needsSetup: (await userCount()) === 0, user: req.user ?? null, version: VERSION, registration: await registrationOpen(),
+  // Shown as a badge on User Maintenance for those who can act on it.
+  pendingRequests: req.user?.permissions.includes('users.approve') ? await pendingCount() : 0,
+}));
 
 // First start only: the database has no users, so the first visitor creates the admin account.
 app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', async (req, reply) => {
@@ -75,7 +97,7 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', as
   const { username, password } = req.body ?? ({} as any);
   if (!username?.trim() || !password || password.length < 8) return reply.code(400).send({ error: 'Pick a username and a password of at least 8 characters' });
   const name = username.trim();
-  const u = await logged(db, { userId: null, username: name, ip: req.ip }, 'auth.setup', `Created the first account, "${name}", with every permission`, async (q) =>
+  const u = await logged(db, { userId: null, username: name, ip: clientIp(req) }, 'auth.setup', `Created the first account, "${name}", with every permission`, async (q) =>
     (await q<User>('INSERT INTO users (username, password_hash, permissions, last_login_at) VALUES ($1, $2, $3, now()) RETURNING id, username, permissions',
       [name, hashPassword(password), ALL_PERMISSIONS]))[0]);
   await startSession(reply, u.id);
@@ -84,22 +106,24 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', as
 });
 
 app.post<{ Body: { username: string; password: string } }>('/api/auth/login', async (req, reply) => {
-  const f = failures.get(req.ip);
+  const ip = clientIp(req);
+  const f = failures.get(ip);
   if (f && f.n >= 10 && f.until > Date.now()) return reply.code(429).send({ error: 'Too many attempts; try again in 15 minutes' });
   const { username, password } = req.body ?? ({} as any);
   const typed = String(username ?? '').slice(0, 64);
-  const [u] = await db.query<User & { password_hash: string; disabled: boolean }>(
-    'SELECT id, username, permissions, password_hash, disabled FROM users WHERE lower(username) = lower($1)', [typed]);
+  const [u] = await db.query<User & { password_hash: string; disabled: boolean; status: string }>(
+    'SELECT id, username, permissions, password_hash, disabled, status FROM users WHERE lower(username) = lower($1)', [typed]);
   if (!u || !verifyPassword(password ?? '', u.password_hash)) {
     const cur = f && f.until > Date.now() ? f : { n: 0, until: 0 };
-    failures.set(req.ip, { n: cur.n + 1, until: Date.now() + 15 * 60_000 });
-    await logged(db, { userId: u?.id ?? null, username: u?.username ?? typed, ip: req.ip }, 'auth.login_failed',
+    failures.set(ip, { n: cur.n + 1, until: Date.now() + 15 * 60_000 });
+    await logged(db, { userId: u?.id ?? null, username: u?.username ?? typed, ip }, 'auth.login_failed',
       u ? 'Failed sign-in: wrong password' : `Failed sign-in: no user called "${typed}"`, async () => {});
-    app.log.warn(`Failed sign-in for "${typed}" from ${req.ip}`);
+    app.log.warn(`Failed sign-in for "${typed}" from ${ip}`);
     return reply.code(401).send({ error: 'Wrong username or password' });
   }
-  failures.delete(req.ip);
-  const who = { userId: u.id, username: u.username, ip: req.ip };
+  failures.delete(ip);
+  const who = { userId: u.id, username: u.username, ip };
+  if (u.status === 'pending') return reply.code(403).send({ error: 'Your request for access is waiting for approval. Try again once an admin has approved it.' });
   if (u.disabled) {
     await logged(db, who, 'auth.login_refused', 'Tried to sign in, but the account is turned off', async () => {});
     return reply.code(403).send({ error: 'This account is turned off; ask an admin' });
@@ -131,18 +155,22 @@ app.post<{ Body: { current: string; next: string } }>('/api/auth/password', asyn
 
 // ---- Users and permissions (Admin page) ---------------------------------------
 // Each action has its own permission; seeing the list needs any one of them.
-const USER_PERMS: Permission[] = ['users.view', 'users.add', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
-const USER_COLUMNS = 'id, rb_id AS "rbId", username, permissions, disabled, created_at, last_login_at';
+const USER_PERMS: Permission[] = ['users.view', 'users.add', 'users.approve', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
+const USER_COLUMNS = 'id, rb_id AS "rbId", username, permissions, disabled, created_at, last_login_at, status, request_note AS "requestNote", requested_at AS "requestedAt"';
 
 /** Enabled accounts that can set permissions, other than `exceptId`: there must always be at least one. */
 const otherAdmins = async (exceptId: number) => (await db.query<{ n: number }>(
-  `SELECT count(*)::int AS n FROM users WHERE id <> $1 AND NOT disabled AND 'users.permissions' = ANY(permissions)`, [exceptId]))[0].n;
+  `SELECT count(*)::int AS n FROM users WHERE id <> $1 AND NOT disabled AND status = 'active' AND 'users.permissions' = ANY(permissions)`, [exceptId]))[0].n;
 const usernameTaken = async (name: string) =>
   (await db.query('SELECT 1 FROM users WHERE lower(username) = lower($1)', [name])).length > 0;
 const NO_LOCKOUT = 'At least one active user must be able to set permissions';
 
-app.get('/api/users', { preHandler: requirePermission(...USER_PERMS) }, async () => ({
-  users: await db.query(`SELECT ${USER_COLUMNS} FROM users ORDER BY lower(username)`),
+app.get('/api/users', { preHandler: requirePermission(...USER_PERMS) }, async (req) => ({
+  users: await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE status = 'active' ORDER BY lower(username)`),
+  // Waiting requests, oldest first, for those who can approve them.
+  requests: can(req, 'users.approve') ? await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE status = 'pending' ORDER BY requested_at`) : [],
+  registration: await registrationOpen(),
+  defaultPermissions: DEFAULT_MEMBER_PERMISSIONS,
   permissions: PERMISSIONS,
 }));
 
@@ -221,6 +249,71 @@ app.delete<{ Params: { id: string } }>('/api/users/:id', { preHandler: requirePe
   await logged(db, actor(req), 'user.delete', `Deleted user "${target.username}"`, (q) => q('DELETE FROM users WHERE id = $1', [id]));
   app.log.info(`${req.user!.username} deleted user "${target.username}"`);
   return { ok: true };
+});
+
+// ---- Access requests (open: anyone can ask from the sign-in page) ---------------------------------------------------
+// The account is created with status 'pending' and no permissions, and can't sign in until it's approved.
+const DEFAULT_MEMBER_PERMISSIONS: Permission[] = ['stablemasters.view'];
+const MAX_PENDING = 100;                       // the whole queue; protects the database from floods
+const REQUESTS_PER_IP = 3;                     // per hour
+const requestsByIp = new Map<string, number[]>();
+
+app.post<{ Body: { username?: string; password?: string; note?: string; website?: string } }>('/api/auth/register', async (req, reply) => {
+  if (!(await registrationOpen())) return reply.code(403).send({ error: "Access requests are turned off. Ask an admin for an account." });
+  const ip = clientIp(req);
+  const b = req.body ?? {};
+  // A field people never see; bots fill it in. Pretend it worked.
+  if (b.website) return { ok: true };
+  const recent = (requestsByIp.get(ip) ?? []).filter((t) => t > Date.now() - 3600_000);
+  if (recent.length >= REQUESTS_PER_IP) return reply.code(429).send({ error: 'Too many requests from your connection; try again in an hour.' });
+  const username = String(b.username ?? '').trim();
+  const password = String(b.password ?? '');
+  const note = String(b.note ?? '').trim().slice(0, 500);
+  if (!username || username.length > 64) return reply.code(400).send({ error: 'Pick a username (up to 64 characters)' });
+  if (password.length < 8) return reply.code(400).send({ error: 'The password needs at least 8 characters' });
+  if (!note) return reply.code(400).send({ error: 'Say who you are and why you want access, so an admin knows to approve you' });
+  if (await usernameTaken(username)) return reply.code(409).send({ error: `The username "${username}" is taken; pick another` });
+  if ((await pendingCount()) >= MAX_PENDING) return reply.code(503).send({ error: 'Too many requests are waiting already; try again later.' });
+  requestsByIp.set(ip, [...recent, Date.now()]);
+  await logged(db, { userId: null, username, ip }, 'user.request', `Requested access as "${username}"`, (q) =>
+    q(`INSERT INTO users (username, password_hash, permissions, status, request_note, requested_at) VALUES ($1, $2, '{}', 'pending', $3, now())`,
+      [username, hashPassword(password), note]));
+  app.log.info(`Access requested by "${username}" from ${ip}`);
+  return { ok: true };
+});
+
+// Approve a waiting request: the account becomes active. Someone who can also set permissions chooses them; anyone
+// else approves with the starting permissions.
+app.post<{ Params: { id: string }; Body: { permissions?: string[] } }>('/api/users/:id/approve', { preHandler: requirePermission('users.approve') }, async (req, reply) => {
+  const id = Number(req.params.id);
+  const [t] = await db.query<{ username: string; status: string }>('SELECT username, status FROM users WHERE id = $1', [id]);
+  if (!t || t.status !== 'pending') return reply.code(404).send({ error: 'No such request (it may have been handled already)' });
+  const permissions = can(req, 'users.permissions') && req.body?.permissions !== undefined ? cleanPermissions(req.body.permissions) : DEFAULT_MEMBER_PERMISSIONS;
+  const u = await logged(db, actor(req), 'user.approve', `Approved the access request from "${t.username}"`, async (q) =>
+    (await q(`UPDATE users SET status = 'active', permissions = $2 WHERE id = $1 AND status = 'pending' RETURNING ${USER_COLUMNS}`, [id, permissions]))[0]);
+  if (!u) return reply.code(409).send({ error: 'That request was handled by someone else just now' });
+  app.log.info(`${req.user!.username} approved "${t.username}"`);
+  return u;
+});
+
+// Decline a waiting request: the account is deleted, freeing the username. The request stays in the Activity log.
+app.post<{ Params: { id: string } }>('/api/users/:id/decline', { preHandler: requirePermission('users.approve') }, async (req, reply) => {
+  const id = Number(req.params.id);
+  const [t] = await db.query<{ username: string; status: string }>('SELECT username, status FROM users WHERE id = $1', [id]);
+  if (!t || t.status !== 'pending') return reply.code(404).send({ error: 'No such request (it may have been handled already)' });
+  await logged(db, actor(req), 'user.decline', `Declined the access request from "${t.username}"`, (q) =>
+    q("DELETE FROM users WHERE id = $1 AND status = 'pending'", [id]));
+  app.log.info(`${req.user!.username} declined "${t.username}"`);
+  return { ok: true };
+});
+
+// Turn access requests on or off.
+app.put<{ Body: { enabled?: boolean } }>('/api/settings/registration', { preHandler: requirePermission('users.approve') }, async (req) => {
+  const enabled = req.body?.enabled === true;
+  await logged(db, actor(req), 'user.settings', enabled ? 'Turned access requests on' : 'Turned access requests off', (q) =>
+    q(`INSERT INTO app_settings (key, value, updated_at) VALUES ('registration', $1::jsonb, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`, [JSON.stringify({ enabled })]), { enabled });
+  return { enabled };
 });
 
 // ---- Travel: stable-masters and their routes ----------------------------------

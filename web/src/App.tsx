@@ -9,7 +9,7 @@ import Travel from './pages/Travel';
 import Importers from './pages/Importers';
 
 export interface Me { id: number; username: string; permissions: string[] }
-interface Auth { needsSetup: boolean; user: Me | null; version: string }
+interface Auth { needsSetup: boolean; user: Me | null; version: string; registration?: boolean; pendingRequests?: number }
 
 export default function App() {
   const [auth, setAuth] = useState<Auth | null>(null);
@@ -22,11 +22,11 @@ export default function App() {
   }, [loadAuth]);
 
   if (!auth) return null;
-  if (!auth.user) return <Login setup={auth.needsSetup} onDone={loadAuth} />;
-  return <Shell user={auth.user} version={auth.version} onSignOut={async () => { await api('/auth/logout', { method: 'POST' }); void loadAuth(); }} />;
+  if (!auth.user) return <Login setup={auth.needsSetup} registration={!!auth.registration} onDone={loadAuth} />;
+  return <Shell user={auth.user} version={auth.version} pending={auth.pendingRequests ?? 0} onPendingChange={loadAuth} onSignOut={async () => { await api('/auth/logout', { method: 'POST' }); void loadAuth(); }} />;
 }
 
-const USER_PERMS = ['users.view', 'users.add', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
+const USER_PERMS = ['users.view', 'users.add', 'users.approve', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
 const LOG_PERMS = ['logs.data', 'logs.users', 'logs.signins'];
 
 // New sections of the book get a line here and a case in Shell's page switch. A section with `perms` shows only to
@@ -41,7 +41,7 @@ const NAV: Section[] = [
 ];
 const OLD_ROUTES: Record<string, string> = { '/admin': '/user-maintenance' };
 
-function Shell({ user, version, onSignOut }: { user: Me; version: string; onSignOut: () => void }) {
+function Shell({ user, version, pending, onPendingChange, onSignOut }: { user: Me; version: string; pending: number; onPendingChange: () => void; onSignOut: () => void }) {
   const [route, go] = useHashRoute();
   const nav = NAV.filter((n) => !n.perms || n.perms.some((p) => user.permissions.includes(p)));
   const page = nav.find((n) => n.to === (OLD_ROUTES[route] ?? route))?.to ?? '/';
@@ -67,6 +67,9 @@ function Shell({ user, version, onSignOut }: { user: Me; version: string; onSign
                 page === to ? 'bg-accent font-medium text-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground')}>
               <Icon className="size-4" />
               {label}
+              {to === '/user-maintenance' && pending > 0 && (
+                <span title={`${pending} access request${pending === 1 ? '' : 's'} waiting`} className="ml-auto rounded-full bg-primary px-1.5 text-xs font-semibold text-primary-foreground">{pending}</span>
+              )}
             </button>
           ))}
         </nav>
@@ -91,7 +94,7 @@ function Shell({ user, version, onSignOut }: { user: Me; version: string; onSign
           </div>
         </header>
         <main className="flex-1 overflow-y-auto p-6 md:p-10">
-          {page === '/user-maintenance' ? <UserMaintenance me={user} />
+          {page === '/user-maintenance' ? <UserMaintenance me={user} onRequestsChanged={onPendingChange} />
             : page === '/activity' ? <Activity />
             : page === '/stable-masters' ? <Travel me={user} />
             : page === '/importers' ? <Importers me={user} />

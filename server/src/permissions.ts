@@ -7,6 +7,7 @@ export const PERMISSIONS = [
 
   { key: 'users.view', group: 'Users', short: 'View', label: 'See users', description: 'Open User Maintenance and see every user and their permissions.' },
   { key: 'users.add', group: 'Users', short: 'Add', label: 'Add users', description: 'Add new users. Without Set permissions, new users start with no permissions.' },
+  { key: 'users.approve', group: 'Users', short: 'Approve', label: 'Approve access requests', description: 'See requests from the sign-in page, approve them (with their permissions) or decline them, and turn requests on or off.' },
   { key: 'users.rename', group: 'Users', short: 'Rename', label: 'Rename users', description: "Change other users' usernames." },
   { key: 'users.password', group: 'Users', short: 'Password', label: 'Reset passwords', description: 'Give another user a new password, which signs them out everywhere.' },
   { key: 'users.disable', group: 'Users', short: 'Turn off', label: 'Turn accounts off and on', description: 'Stop a user signing in without deleting the account, and turn it back on.' },
