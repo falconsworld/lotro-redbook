@@ -241,6 +241,15 @@ app.get('/api/travel', { preHandler: requirePermission('stablemasters.view') }, 
   };
 });
 
+// Stable-masters page: the browser builds the export file; this records it in the Activity log.
+app.post<{ Body: { rows?: number; columns?: string[]; file?: string } }>('/api/travel/export', { preHandler: requirePermission('stablemasters.export') }, async (req) => {
+  const rows = Math.max(0, Number(req.body?.rows) || 0);
+  const columns = (Array.isArray(req.body?.columns) ? req.body.columns : []).map(String).slice(0, 50);
+  const file = String(req.body?.file ?? '').slice(0, 200);
+  await logged(db, actor(req), 'data.export', `Exported ${rows.toLocaleString('en')} stable-masters to ${file || 'a Lua file'}`, async () => {}, { rows, columns, file });
+  return { ok: true };
+});
+
 // Importers page: update the travel data from what the browser read from the game files.
 app.post('/api/travel/import', { preHandler: requirePermission('stablemasters.import'), bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
   const body = req.body as TravelData & { source?: string };
@@ -273,17 +282,17 @@ app.get<{ Querystring: { kind?: string; who?: string; q?: string; before?: strin
   if (req.query.before) { params.push(Number(req.query.before)); where.push(`e.id < $${params.length}`); }
   const text = String(req.query.q ?? '').trim();
   if (text) {
-    // An RB number finds every event that touched that record; other text searches the summary, user and record names.
+    // An RB number finds that log entry, or every entry that touched that record; other text searches the summary, user and record names.
     params.push(text);
     const p = `$${params.length}`;
     where.push(/^rb\d+$/i.test(text)
-      ? `EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.rb_id = upper(${p}))`
+      ? `(e.rb_id = upper(${p}) OR EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.rb_id = upper(${p})))`
       : `(e.summary ILIKE '%' || ${p} || '%' OR e.username ILIKE '%' || ${p} || '%'
           OR EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.label ILIKE '%' || ${p} || '%'))`);
   }
   params.push(limit + 1);
   const rows = await db.query(
-    `SELECT e.id, e.at, e.user_id AS "userId", e.username, e.action, e.summary, e.ip, e.details, ${EVENT_KIND} AS kind,
+    `SELECT e.id, e.rb_id AS "rbId", e.at, e.user_id AS "userId", e.username, e.action, e.summary, e.ip, e.details, ${EVENT_KIND} AS kind,
             coalesce(c.added, 0) AS added, coalesce(c.changed, 0) AS changed, coalesce(c.removed, 0) AS removed
      FROM audit_events e
      LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE op = 'added')::int AS added, count(*) FILTER (WHERE op = 'changed')::int AS changed,

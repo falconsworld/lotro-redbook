@@ -2,6 +2,7 @@
 // "<area>.<action>") and the admin page lists them automatically, under their group.
 export const PERMISSIONS = [
   { key: 'stablemasters.view', group: 'Stable-masters', short: 'View', label: 'View stable-masters', description: 'Open the Stable-masters page.' },
+  { key: 'stablemasters.export', group: 'Stable-masters', short: 'Export', label: 'Export stable-masters', description: 'Export stable-masters to a Lua file for LOTRO plugins.' },
   { key: 'stablemasters.import', group: 'Stable-masters', short: 'Import', label: 'Import stable-masters', description: 'Use the stable-masters importer on the Importers page, which updates that data from the game files.' },
 
   { key: 'users.view', group: 'Users', short: 'View', label: 'See users', description: 'Open User Maintenance and see every user and their permissions.' },

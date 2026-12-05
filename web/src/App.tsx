@@ -92,7 +92,7 @@ function Shell({ user, version, onSignOut }: { user: Me; version: string; onSign
         <main className="flex-1 overflow-y-auto p-6 md:p-10">
           {page === '/user-maintenance' ? <UserMaintenance me={user} />
             : page === '/activity' ? <Activity />
-            : page === '/stable-masters' ? <Travel />
+            : page === '/stable-masters' ? <Travel me={user} />
             : page === '/importers' ? <Importers />
             : <Welcome username={user.username} />}
         </main>

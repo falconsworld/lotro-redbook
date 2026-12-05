@@ -1,7 +1,9 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Search } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, Search } from 'lucide-react';
 import { api, ago, cn } from '../lib';
-import { Badge, Card, Input } from '../ui';
+import { Badge, Button, Card, Input } from '../ui';
+import type { Me } from '../App';
+import TravelExport from './TravelExport';
 
 interface Location { id: number; rbId: string; name: string; swift: boolean; allowPaperItems: boolean }
 interface Npc { id: number; rbId: string; name: string | null; title: string | null; kind: string; locationId: number | null; webId: number; mustBeDiscovered: boolean; importedAt: string }
@@ -29,12 +31,13 @@ export function money(copper: number | null): string {
 const date = (d: string) => new Date(d).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 const hex = (id: number) => `0x${id.toString(16).toUpperCase()}`;
 
-export default function Travel() {
+export default function Travel({ me }: { me: Me }) {
   const [data, setData] = useState<TravelData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [kind, setKind] = useState('stable-master');
   const [q, setQ] = useState('');
   const [open, setOpen] = useState<number | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   useEffect(() => { api<TravelData>('/travel').then(setData, (e) => setError((e as Error).message)); }, []);
 
@@ -90,7 +93,14 @@ export default function Travel() {
           <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name, place, destination or RB number" className="pl-9" />
         </div>
+        {me.permissions.includes('stablemasters.export') && (
+          <Button variant="outline" disabled={!data?.npcs.length} onClick={() => setExporting(true)}><Download className="size-4" />Export</Button>
+        )}
       </div>
+      {data && (
+        <TravelExport open={exporting} onClose={() => setExporting(false)} username={me.username} shown={rows} all={data.npcs}
+          ctx={{ loc, byWeb }} gameDataDate={data.source?.gameDataDate} kindLabel={KINDS.find((k) => k.key === kind)?.label ?? kind} searched={!!q.trim()} />
+      )}
 
       <Card className="mt-4 overflow-x-auto">
         <table className="w-full text-sm">
@@ -99,7 +109,7 @@ export default function Travel() {
               <th className="w-8" />
               <th className="px-3 py-3 font-medium">RB number</th>
               <th className="px-3 py-3 font-medium">Location</th>
-              <th className="px-3 py-3 font-medium">Name</th>
+              <th className="px-3 py-3 font-medium">NPC Name</th>
               <th className="px-3 py-3 font-medium">Title</th>
               <th className="px-3 py-3 text-right font-medium">Destinations</th>
               <th className="px-3 py-3 text-right font-medium">Imported</th>

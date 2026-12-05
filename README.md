@@ -28,10 +28,40 @@ each destination with its cost. That file stays on your PC (git ignores it). Whe
 one, it loads it into the `travel_locations`, `travel_npcs` and `travel_routes` tables whenever the file has changed. The
 **Stable-masters** page shows the data to anyone with **View stable-masters**.
 
+## Export for Lua plugins
+
+On **Stable-masters**, **Export** (needs **Export stable-masters**) lets you pick the rows (the ones shown, or all) and
+the columns. The RB number is always included. You then choose where to save in the save dialog (Chrome and Edge;
+other browsers download the file). The export goes in the Activity log.
+
+The file is the Red Book's standard export, the same for every table, and loads in LOTRO's Lua 5.1:
+
+```lua
+local data = {
+  ["format"] = "LOTRO Red Book export", ["formatVersion"] = 1, ["table"] = "StableMasters",
+  ["exportedAt"] = "2026-12-05T20:09:34Z", ["exportedBy"] = "sean", ["gameDataDate"] = "2026-12-04",
+  ["columns"] = { "rbId", "npcName", "location", "destinations" },
+  ["count"] = 449,
+  ["order"] = { "RB000779", "RB000780", ... },          -- RB numbers in the order the page listed them
+  ["rows"] = {
+    ["RB000801"] = { ["rbId"] = "RB000801", ["npcName"] = "Breglobor", ["location"] = "Thorenhad",
+                     ["destinations"] = { { ["rbId"] = "RB001512", ["name"] = "Tham Lumren", ["costCopper"] = 1500 }, ... } },
+  },
+}
+RedBook = RedBook or {}
+RedBook.StableMasters = data
+return data
+```
+
+A plugin can `import` the file (then use `RedBook.StableMasters`) or `dofile` it (it returns the table). Look rows up
+by RB number with `data.rows["RB000801"]`, or walk `data.order` for the page's order. Empty values are left out, since
+Lua tables can't hold nil. The file is plain ASCII: accented letters are written as Lua byte escapes (`\195\173`
+for í), so they load the same in any editor. The writer is `web/src/export.ts`; a new table's export reuses it.
+
 ## Red Book numbers
 
 Every record gets its own number, starting with RB: RB000001, RB000002 and so on, from one counter shared by every
-table (users, places, travel NPCs, routes). The database hands it out when a record is added, whoever adds it. A number
+table (users, places, travel NPCs, routes, and Activity log entries). The database hands it out when a record is added, whoever adds it. A number
 is never reused. Imports update records in place, so a stable-master keeps its number from one import to the next.
 Search for an RB number on the Stable-masters page or in the Activity log.
 
@@ -53,7 +83,7 @@ on **User Maintenance** (`server/src/permissions.ts`):
 
 | Group | Permissions |
 |---|---|
-| Stable-masters | View, Import |
+| Stable-masters | View, Export, Import |
 | Users | See users, Add, Rename, Reset passwords, Turn accounts off and on, Delete, Set permissions |
 | Activity log | See data changes, See user changes, See sign-ins |
 
@@ -119,6 +149,7 @@ http://localhost:5174.
 | PATCH | `/api/users/:id` | any of `{ username, password, disabled, permissions }` (Rename, Reset passwords, Turn off, Set permissions) |
 | DELETE | `/api/users/:id` | (Delete users) |
 | GET | `/api/travel` | `{ source, locations, npcs, routes }` (View stable-masters) |
+| POST | `/api/travel/export` | `{ rows, columns, file }`: records an export in the Activity log (Export stable-masters) |
 | GET | `/api/logs` | `?kind=&who=&q=&before=`: events, newest first (Activity log permissions) |
 | GET | `/api/logs/:id/changes` | `?op=&offset=`: the records one event touched |
 | POST | `/api/travel/import` | `{ locations, masters, routes, ... }`: checks it, then updates the travel data (Import stable-masters) |
