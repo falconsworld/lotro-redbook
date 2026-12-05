@@ -1,0 +1,54 @@
+# LOTRO Red Book stack for Portainer (Stacks > Add stack > Web editor).
+# Required environment variable:  REDBOOK_DB_PASSWORD (openssl rand -hex 32)
+# If the image is private, add ghcr.io under Portainer > Registries first.
+services:
+  redbook:
+    image: ghcr.io/falconsworld/lotro-redbook:${REDBOOK_VERSION:-latest}
+    container_name: ${REDBOOK_NAME:-lotro-redbook}
+    hostname: ${REDBOOK_NAME:-lotro-redbook}
+    restart: unless-stopped
+    depends_on:
+      redbook_postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${REDBOOK_DB_USER:-redbook}:${REDBOOK_DB_PASSWORD:?set REDBOOK_DB_PASSWORD}@redbook_postgres:5432/redbook?sslmode=disable
+      COOKIE_SECURE: "true"
+      TZ: ${TZ:-America/New_York}
+    volumes:
+      - ${REDBOOK_CONFIG_PATH:-/appdata/lotro-redbook}:/config
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: docker_network
+      traefik.http.routers.redbook.rule: Host(`${REDBOOK_DOMAIN:?set REDBOOK_DOMAIN}`)
+      traefik.http.routers.redbook.entrypoints: https
+      traefik.http.routers.redbook.service: redbook
+      traefik.http.services.redbook.loadbalancer.server.port: "7479"
+    networks:
+      - docker_network
+      - redbook_internal
+
+  redbook_postgres:
+    image: postgres:${POSTGRES_VERSION:-17-alpine}
+    container_name: ${REDBOOK_NAME:-lotro-redbook}-postgres
+    hostname: ${REDBOOK_NAME:-lotro-redbook}-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${REDBOOK_DB_USER:-redbook}
+      POSTGRES_PASSWORD: ${REDBOOK_DB_PASSWORD:?set REDBOOK_DB_PASSWORD}
+      POSTGRES_DB: redbook
+    volumes:
+      - ${REDBOOK_DB_PATH:-/appdata/lotro-redbook-postgres}:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - redbook_internal
+
+networks:
+  docker_network:
+    external: true
+  redbook_internal:
+    internal: true

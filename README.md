@@ -1,0 +1,75 @@
+# LOTRO Red Book
+
+One standardized, central home for Lord of the Rings Online data. It's built the same way as Organizarr: a Fastify
+server, a React and Tailwind web UI, and its own Postgres database, all running in Docker.
+
+Right now it starts empty. It has accounts, a login page, a welcome page and an admin page. LOTRO data tables come next.
+
+## Users and permissions
+
+The first account (created on the first visit) gets every permission. Anyone with **Manage users** sees **Admin** in
+the sidebar, where they can:
+
+- add users with a username, password and permissions
+- tick permissions on and off in the table (it saves straight away)
+- rename a user, set a new password (which signs them out everywhere), turn an account off or on, or delete it
+
+You can't remove your own admin access, turn off your own account or delete it, and at least one active user must always
+be able to manage users, so nobody gets locked out.
+
+The permissions are listed in `server/src/permissions.ts`: **View data**, **Add and edit data** and **Manage users**.
+Add a line there for a new one and it appears on the admin page. Protect a route with
+`{ preHandler: requirePermission('data.edit') }`.
+
+## Run it with Docker
+
+```sh
+cp .env.example .env        # then set POSTGRES_PASSWORD (openssl rand -hex 32)
+docker compose up -d --build
+```
+
+Open http://localhost:7479. The first visit asks you to create the admin account; after that it's a normal login.
+
+- `config/` and `postgres/` (next to `docker-compose.yml`, or under `APPDATA`) hold the app's data and the database.
+- Behind https (a reverse proxy or Cloudflare Tunnel), set `COOKIE_SECURE=true`.
+- `portainer-stack.yml` is the same stack for Portainer with Traefik labels. It uses the image that
+  `.github/workflows/docker.yml` builds and pushes to `ghcr.io/<owner>/lotro-redbook` on every push to `main`.
+
+## Develop on Windows (no Docker needed)
+
+```sh
+npm install
+npm run build && npm start   # http://localhost:7479
+```
+
+With no `DATABASE_URL`, the server uses PGlite, an embedded Postgres, in `server/data/pglite`. Delete that folder to
+start over. For live reload, run `npm run dev:server` and `npm run dev:web` in two terminals, then open
+http://localhost:5174.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `server/src/index.ts` | API: health check, account setup, sign-in, sign-out and password change, and serving the web UI |
+| `server/src/db.ts` | Postgres or PGlite connection, plus the migration runner |
+| `server/migrations/` | SQL files run once each, in order. Add `002_....sql` for the first LOTRO tables |
+| `web/src/App.tsx` | Sign-in gate and the app shell (sidebar, theme toggle, sign out). Add new pages to `NAV` |
+| `server/src/permissions.ts` | The list of permissions shown on the admin page |
+| `web/src/pages/` | `Login.tsx`, `Welcome.tsx` and `Admin.tsx` |
+
+## API
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/health` | `{ ok, version }` (open) |
+| GET | `/api/auth/state` | `{ needsSetup, user, version }` (open) |
+| POST | `/api/auth/setup` | `{ username, password }`: creates the first account (only while there are none) |
+| POST | `/api/auth/login` | `{ username, password }`: sets the `redbook_session` cookie (30 days) |
+| POST | `/api/auth/logout` | |
+| POST | `/api/auth/password` | `{ current, next }` |
+| GET | `/api/users` | `{ users, permissions }` (Manage users) |
+| POST | `/api/users` | `{ username, password, permissions }` (Manage users) |
+| PATCH | `/api/users/:id` | any of `{ username, password, permissions, disabled }` (Manage users) |
+| DELETE | `/api/users/:id` | (Manage users) |
+
+Everything else under `/api/` needs a signed-in session.
