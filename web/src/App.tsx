@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, LogOut, Moon, ShieldCheck, Sun, type LucideIcon } from 'lucide-react';
+import { BookOpen, LogOut, Moon, ShieldCheck, Sun, Waypoints, type LucideIcon } from 'lucide-react';
 import { api, cn, useHashRoute } from './lib';
 import Login from './pages/Login';
 import Welcome from './pages/Welcome';
 import Admin from './pages/Admin';
+import Travel from './pages/Travel';
 
 export interface Me { id: number; username: string; permissions: string[] }
 interface Auth { needsSetup: boolean; user: Me | null; version: string }
@@ -26,6 +27,7 @@ export default function App() {
 // New sections of the book get a line here and a case in Shell's page switch. `perm` hides it from users without it.
 const NAV: { to: string; label: string; icon: LucideIcon; perm?: string }[] = [
   { to: '/', label: 'Welcome', icon: BookOpen },
+  { to: '/stable-masters', label: 'Stable-masters', icon: Waypoints, perm: 'data.view' },
   { to: '/admin', label: 'Admin', icon: ShieldCheck, perm: 'users.manage' },
 ];
 
@@ -79,7 +81,7 @@ function Shell({ user, version, onSignOut }: { user: Me; version: string; onSign
           </div>
         </header>
         <main className="flex-1 overflow-y-auto p-6 md:p-10">
-          {page === '/admin' ? <Admin me={user} /> : <Welcome username={user.username} />}
+          {page === '/admin' ? <Admin me={user} /> : page === '/stable-masters' ? <Travel /> : <Welcome username={user.username} />}
         </main>
       </div>
     </div>

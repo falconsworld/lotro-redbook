@@ -5,6 +5,23 @@ server, a React and Tailwind web UI, and its own Postgres database, all running 
 
 Right now it starts empty. It has accounts, a login page, a welcome page and an admin page. LOTRO data tables come next.
 
+## Game data
+
+Data comes straight from a local LOTRO install. The readers in `tools/dat` only ever open the game's files to read;
+they never change them.
+
+**Stable-masters and travel routes:** run
+
+```sh
+cd tools/dat
+python extract_travel.py "C:/Program Files (x86)/StandingStoneGames/The Lord of the Rings Online"
+```
+
+It writes `server/seed/travel.json`: every stable-master, dock-master and other travel NPC, the place each stands, and
+each destination with its cost. That file stays on your PC (git ignores it). When a server is started next to one, it
+loads it into the `travel_locations`, `travel_npcs` and `travel_routes` tables whenever the file has changed. The
+**Stable-masters** page shows the data to anyone with **View data**.
+
 ## Users and permissions
 
 The first account (created on the first visit) gets every permission. Anyone with **Manage users** sees **Admin** in

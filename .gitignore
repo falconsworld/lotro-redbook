@@ -8,3 +8,5 @@ postgres/
 __pycache__/
 *.pyc
 .claude/settings.local.json
+# Extracted game data stays on this PC; import it on the Importers page.
+server/seed/*.json

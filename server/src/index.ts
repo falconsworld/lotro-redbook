@@ -7,6 +7,7 @@ import fstatic from '@fastify/static';
 import { migrate, openDb } from './db.js';
 import { hashPassword, newToken, verifyPassword } from './passwords.js';
 import { ALL_PERMISSIONS, cleanPermissions, PERMISSIONS, type Permission } from './permissions.js';
+import { importTravel } from './seed.js';
 
 /** The app's version, from server/package.json (next to dist/ in the image and in the repo). */
 const VERSION: string = (() => {
@@ -21,6 +22,7 @@ const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true';
 const db = await openDb();
 await migrate(db);
 await db.query('DELETE FROM sessions WHERE expires_at < now()');
+await importTravel(db, (m) => console.log(m));
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, trustProxy: true });
 await app.register(cookie);
@@ -183,6 +185,22 @@ app.delete<{ Params: { id: string } }>('/api/users/:id', manage, async (req, rep
   await db.query('DELETE FROM users WHERE id = $1', [id]);
   app.log.info(`${req.user!.username} deleted user "${target.username}"`);
   return { ok: true };
+});
+
+// ---- Travel: stable-masters and their routes (needs data.view) ----------------
+app.get('/api/travel', { preHandler: requirePermission('data.view') }, async () => {
+  const [imp] = await db.query<{ imported_at: string; details: Record<string, unknown> }>(
+    "SELECT imported_at, details FROM data_imports WHERE source = 'travel'");
+  return {
+    source: imp ? { importedAt: imp.imported_at, ...imp.details } : null,
+    locations: await db.query('SELECT id, name, swift, allow_paper_items AS "allowPaperItems" FROM travel_locations'),
+    npcs: await db.query(
+      `SELECT id, name, title, kind, location_id AS "locationId", web_id AS "webId", must_be_discovered AS "mustBeDiscovered"
+       FROM travel_npcs ORDER BY id`),
+    routes: await db.query(
+      `SELECT web_id AS "webId", to_location_id AS "toId", name, cost_copper AS cost, min_level AS "minLevel"
+       FROM travel_routes ORDER BY id`),
+  };
 });
 
 // ---- Web UI -----------------------------------------------------------------
