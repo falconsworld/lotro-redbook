@@ -3,9 +3,9 @@ import { ChevronDown, ChevronRight, Search } from 'lucide-react';
 import { api, ago, cn } from '../lib';
 import { Badge, Card, Input } from '../ui';
 
-interface Location { id: number; name: string; swift: boolean; allowPaperItems: boolean }
-interface Npc { id: number; name: string | null; title: string | null; kind: string; locationId: number | null; webId: number; mustBeDiscovered: boolean; importedAt: string }
-interface Route { webId: number; toId: number | null; name: string | null; cost: number | null; minLevel: number | null }
+interface Location { id: number; rbId: string; name: string; swift: boolean; allowPaperItems: boolean }
+interface Npc { id: number; rbId: string; name: string | null; title: string | null; kind: string; locationId: number | null; webId: number; mustBeDiscovered: boolean; importedAt: string }
+interface Route { rbId: string; webId: number; toId: number | null; name: string | null; cost: number | null; minLevel: number | null }
 interface TravelData {
   source: { importedAt: string; extractedAt?: string; gameDataDate?: string } | null;
   locations: Location[]; npcs: Npc[]; routes: Route[];
@@ -58,7 +58,9 @@ export default function Travel() {
       .filter((n) => kind === 'all' || n.kind === kind)
       .filter((n) => {
         if (!needle) return true;
-        const hay = [n.name, n.title, loc.get(n.locationId!)?.name, ...(byWeb.get(n.webId) ?? []).map((r) => loc.get(r.toId!)?.name)];
+        const routes = byWeb.get(n.webId) ?? [];
+        const hay = [n.rbId, n.name, n.title, loc.get(n.locationId!)?.name, loc.get(n.locationId!)?.rbId,
+          ...routes.map((r) => loc.get(r.toId!)?.name), ...routes.map((r) => r.rbId)];
         return hay.some((s) => s?.toLowerCase().includes(needle));
       })
       .sort((a, b) => (loc.get(a.locationId!)?.name ?? '').localeCompare(loc.get(b.locationId!)?.name ?? '') || (a.name ?? '').localeCompare(b.name ?? ''));
@@ -86,7 +88,7 @@ export default function Travel() {
         </div>
         <div className="relative min-w-60 flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name, place or destination" className="pl-9" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name, place, destination or RB number" className="pl-9" />
         </div>
       </div>
 
@@ -95,6 +97,7 @@ export default function Travel() {
           <thead>
             <tr className="border-b text-left text-xs text-muted-foreground">
               <th className="w-8" />
+              <th className="px-3 py-3 font-medium">RB number</th>
               <th className="px-3 py-3 font-medium">Location</th>
               <th className="px-3 py-3 font-medium">Name</th>
               <th className="px-3 py-3 font-medium">Title</th>
@@ -110,6 +113,7 @@ export default function Travel() {
                 <Fragment key={n.id}>
                   <tr onClick={() => setOpen(isOpen ? null : n.id)} className={cn('cursor-pointer border-b hover:bg-muted/40', isOpen && 'bg-muted/40')}>
                     <td className="pl-3 text-muted-foreground">{isOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}</td>
+                    <td className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-muted-foreground">{n.rbId}</td>
                     <td className="px-3 py-2.5 font-medium">{loc.get(n.locationId!)?.name ?? '-'}</td>
                     <td className="px-3 py-2.5">{n.name ?? '-'}</td>
                     <td className="px-3 py-2.5 text-muted-foreground">{n.title ?? ''}</td>
@@ -119,9 +123,10 @@ export default function Travel() {
                   {isOpen && (
                     <tr className="border-b bg-muted/20">
                       <td />
-                      <td colSpan={5} className="px-3 pt-2 pb-4">
+                      <td colSpan={6} className="px-3 pt-2 pb-4">
                         <div className="mb-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
                           <span>NPC {hex(n.id)}</span><span>Travel web {hex(n.webId)}</span>
+                          {loc.get(n.locationId!) && <span>Place {loc.get(n.locationId!)!.rbId}</span>}
                           {n.mustBeDiscovered && <Badge tone="gold">Must be discovered first</Badge>}
                         </div>
                         <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
@@ -130,6 +135,7 @@ export default function Travel() {
                             return (
                               <div key={i} className="flex items-center justify-between gap-3 border-b border-dashed py-1">
                                 <span className="flex items-center gap-2">
+                                  <span className="font-mono text-xs text-muted-foreground" title="Route RB number">{r.rbId}</span>
                                   {to?.name ?? r.name ?? '-'}
                                   {to?.swift && <Badge tone="primary">Swift</Badge>}
                                   {r.minLevel ? <Badge>Level {r.minLevel}+</Badge> : null}

@@ -6,7 +6,8 @@ import cookie from '@fastify/cookie';
 import fstatic from '@fastify/static';
 import { migrate, openDb } from './db.js';
 import { hashPassword, newToken, verifyPassword } from './passwords.js';
-import { ALL_PERMISSIONS, cleanPermissions, PERMISSIONS, type Permission } from './permissions.js';
+import { changeCounts, logged, type Actor } from './audit.js';
+import { ALL_PERMISSIONS, cleanPermissions, logPermissionFor, PERMISSIONS, type Permission } from './permissions.js';
 import { importTravel, replaceTravel, validateTravel, type TravelData } from './seed.js';
 
 /** The app's version, from server/package.json (next to dist/ in the image and in the repo). */
@@ -30,10 +31,16 @@ await app.register(cookie);
 interface User { id: number; username: string; permissions: Permission[] }
 declare module 'fastify' { interface FastifyRequest { user?: User } }
 
-/** Use as a route's preHandler: refuses the request unless the signed-in user has `perm`. */
-const requirePermission = (perm: Permission) => async (req: FastifyRequest, reply: FastifyReply) => {
-  if (!req.user?.permissions.includes(perm)) return reply.code(403).send({ error: "You don't have permission to do that" });
+const can = (req: FastifyRequest, perm: Permission) => !!req.user?.permissions.includes(perm);
+const DENIED = { error: "You don't have permission to do that" };
+
+/** Use as a route's preHandler: refuses the request unless the signed-in user has at least one of `perms`. */
+const requirePermission = (...perms: Permission[]) => async (req: FastifyRequest, reply: FastifyReply) => {
+  if (!perms.some((p) => can(req, p))) return reply.code(403).send(DENIED);
 };
+
+/** The signed-in user, as the activity log records them. */
+const actor = (req: FastifyRequest): Actor => ({ userId: req.user?.id ?? null, username: req.user?.username ?? 'anonymous', ip: req.ip });
 
 // ---- Auth -------------------------------------------------------------------
 const OPEN = new Set(['/api/health', '/api/auth/state', '/api/auth/login', '/api/auth/setup']);
@@ -67,9 +74,10 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', as
   if ((await userCount()) > 0) return reply.code(409).send({ error: 'An account already exists' });
   const { username, password } = req.body ?? ({} as any);
   if (!username?.trim() || !password || password.length < 8) return reply.code(400).send({ error: 'Pick a username and a password of at least 8 characters' });
-  const [u] = await db.query<User>(
-    'INSERT INTO users (username, password_hash, permissions, last_login_at) VALUES ($1, $2, $3, now()) RETURNING id, username, permissions',
-    [username.trim(), hashPassword(password), ALL_PERMISSIONS]);
+  const name = username.trim();
+  const u = await logged(db, { userId: null, username: name, ip: req.ip }, 'auth.setup', `Created the first account, "${name}", with every permission`, async (q) =>
+    (await q<User>('INSERT INTO users (username, password_hash, permissions, last_login_at) VALUES ($1, $2, $3, now()) RETURNING id, username, permissions',
+      [name, hashPassword(password), ALL_PERMISSIONS]))[0]);
   await startSession(reply, u.id);
   app.log.info(`Admin account "${u.username}" created`);
   return { user: u };
@@ -79,78 +87,100 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/login', as
   const f = failures.get(req.ip);
   if (f && f.n >= 10 && f.until > Date.now()) return reply.code(429).send({ error: 'Too many attempts; try again in 15 minutes' });
   const { username, password } = req.body ?? ({} as any);
+  const typed = String(username ?? '').slice(0, 64);
   const [u] = await db.query<User & { password_hash: string; disabled: boolean }>(
-    'SELECT id, username, permissions, password_hash, disabled FROM users WHERE lower(username) = lower($1)', [username ?? '']);
+    'SELECT id, username, permissions, password_hash, disabled FROM users WHERE lower(username) = lower($1)', [typed]);
   if (!u || !verifyPassword(password ?? '', u.password_hash)) {
     const cur = f && f.until > Date.now() ? f : { n: 0, until: 0 };
     failures.set(req.ip, { n: cur.n + 1, until: Date.now() + 15 * 60_000 });
-    app.log.warn(`Failed sign-in for "${String(username ?? '').slice(0, 64)}" from ${req.ip}`);
+    await logged(db, { userId: u?.id ?? null, username: u?.username ?? typed, ip: req.ip }, 'auth.login_failed',
+      u ? 'Failed sign-in: wrong password' : `Failed sign-in: no user called "${typed}"`, async () => {});
+    app.log.warn(`Failed sign-in for "${typed}" from ${req.ip}`);
     return reply.code(401).send({ error: 'Wrong username or password' });
   }
   failures.delete(req.ip);
-  if (u.disabled) return reply.code(403).send({ error: 'This account is turned off; ask an admin' });
+  const who = { userId: u.id, username: u.username, ip: req.ip };
+  if (u.disabled) {
+    await logged(db, who, 'auth.login_refused', 'Tried to sign in, but the account is turned off', async () => {});
+    return reply.code(403).send({ error: 'This account is turned off; ask an admin' });
+  }
   await startSession(reply, u.id);
-  await db.query('UPDATE users SET last_login_at = now() WHERE id = $1', [u.id]);
+  await logged(db, who, 'auth.login', 'Signed in', (q) => q('UPDATE users SET last_login_at = now() WHERE id = $1', [u.id]));
   return { user: { id: u.id, username: u.username, permissions: u.permissions } };
 });
 
 app.post('/api/auth/logout', async (req, reply) => {
   const token = req.cookies[COOKIE];
   if (token) await db.query('DELETE FROM sessions WHERE token = $1', [token]);
+  if (req.user) await logged(db, actor(req), 'auth.logout', 'Signed out', async () => {});
   reply.clearCookie(COOKIE, { path: '/' });
   return { ok: true };
 });
 
+// Anyone signed in can change their own password; no permission needed.
 app.post<{ Body: { current: string; next: string } }>('/api/auth/password', async (req, reply) => {
   const [u] = await db.query<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = $1', [req.user!.id]);
   if (!verifyPassword(req.body?.current ?? '', u.password_hash)) return reply.code(400).send({ error: 'Current password is wrong' });
   if ((req.body?.next ?? '').length < 8) return reply.code(400).send({ error: 'New password needs at least 8 characters' });
-  await db.query('UPDATE users SET password_hash = $2 WHERE id = $1', [req.user!.id, hashPassword(req.body.next)]);
-  await db.query('DELETE FROM sessions WHERE user_id = $1 AND token <> $2', [req.user!.id, req.cookies[COOKIE]]);
+  await logged(db, actor(req), 'auth.password', 'Changed their own password', async (q) => {
+    await q('UPDATE users SET password_hash = $2 WHERE id = $1', [req.user!.id, hashPassword(req.body.next)]);
+    await q('DELETE FROM sessions WHERE user_id = $1 AND token <> $2', [req.user!.id, req.cookies[COOKIE]]);
+  });
   return { ok: true };
 });
 
-// ---- Users and permissions (admin page; needs users.manage) -------------------
-const manage = { preHandler: requirePermission('users.manage') };
-const USER_COLUMNS = 'id, username, permissions, disabled, created_at, last_login_at';
+// ---- Users and permissions (Admin page) ---------------------------------------
+// Each action has its own permission; seeing the list needs any one of them.
+const USER_PERMS: Permission[] = ['users.view', 'users.add', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
+const USER_COLUMNS = 'id, rb_id AS "rbId", username, permissions, disabled, created_at, last_login_at';
 
-/** Enabled accounts that can manage users, other than `exceptId`: there must always be at least one. */
+/** Enabled accounts that can set permissions, other than `exceptId`: there must always be at least one. */
 const otherAdmins = async (exceptId: number) => (await db.query<{ n: number }>(
-  `SELECT count(*)::int AS n FROM users WHERE id <> $1 AND NOT disabled AND 'users.manage' = ANY(permissions)`, [exceptId]))[0].n;
+  `SELECT count(*)::int AS n FROM users WHERE id <> $1 AND NOT disabled AND 'users.permissions' = ANY(permissions)`, [exceptId]))[0].n;
 const usernameTaken = async (name: string) =>
   (await db.query('SELECT 1 FROM users WHERE lower(username) = lower($1)', [name])).length > 0;
+const NO_LOCKOUT = 'At least one active user must be able to set permissions';
 
-app.get('/api/users', manage, async () => ({
+app.get('/api/users', { preHandler: requirePermission(...USER_PERMS) }, async () => ({
   users: await db.query(`SELECT ${USER_COLUMNS} FROM users ORDER BY lower(username)`),
   permissions: PERMISSIONS,
 }));
 
-app.post<{ Body: { username: string; password: string; permissions: string[] } }>('/api/users', manage, async (req, reply) => {
+app.post<{ Body: { username: string; password: string; permissions: string[] } }>('/api/users', { preHandler: requirePermission('users.add') }, async (req, reply) => {
   const username = String(req.body?.username ?? '').trim();
   const password = String(req.body?.password ?? '');
   if (!username || username.length > 64) return reply.code(400).send({ error: 'Pick a username (up to 64 characters)' });
   if (password.length < 8) return reply.code(400).send({ error: 'The password needs at least 8 characters' });
   if (await usernameTaken(username)) return reply.code(409).send({ error: `There's already a user called "${username}"` });
-  const [u] = await db.query(
-    `INSERT INTO users (username, password_hash, permissions) VALUES ($1, $2, $3) RETURNING ${USER_COLUMNS}`,
-    [username, hashPassword(password), cleanPermissions(req.body?.permissions)]);
+  // Only someone who can set permissions can hand them out.
+  const permissions = can(req, 'users.permissions') ? cleanPermissions(req.body?.permissions) : [];
+  const u = await logged(db, actor(req), 'user.add', `Added user "${username}"`, async (q) =>
+    (await q(`INSERT INTO users (username, password_hash, permissions) VALUES ($1, $2, $3) RETURNING ${USER_COLUMNS}`,
+      [username, hashPassword(password), permissions]))[0]);
   app.log.info(`${req.user!.username} added user "${username}"`);
   return u;
 });
 
 app.patch<{ Params: { id: string }; Body: { username?: string; permissions?: string[]; disabled?: boolean; password?: string } }>(
-  '/api/users/:id', manage, async (req, reply) => {
+  '/api/users/:id', { preHandler: requirePermission('users.rename', 'users.password', 'users.disable', 'users.permissions') }, async (req, reply) => {
     const id = Number(req.params.id);
     const [target] = await db.query<{ id: number; username: string; permissions: string[]; disabled: boolean }>(
       'SELECT id, username, permissions, disabled FROM users WHERE id = $1', [id]);
     if (!target) return reply.code(404).send({ error: 'No such user' });
     const b = req.body ?? {};
     const self = id === req.user!.id;
+    // Each kind of change needs its own permission.
+    if (b.username !== undefined && !can(req, 'users.rename')) return reply.code(403).send({ error: "You don't have permission to rename users" });
+    if (b.password !== undefined && !can(req, 'users.password')) return reply.code(403).send({ error: "You don't have permission to reset passwords" });
+    if (b.disabled !== undefined && !can(req, 'users.disable')) return reply.code(403).send({ error: "You don't have permission to turn accounts off or on" });
+    if (b.permissions !== undefined && !can(req, 'users.permissions')) return reply.code(403).send({ error: "You don't have permission to set permissions" });
+
     const permissions = b.permissions !== undefined ? cleanPermissions(b.permissions) : undefined;
-    const losesAdmin = (permissions && !permissions.includes('users.manage')) || b.disabled === true;
-    if (self && losesAdmin) return reply.code(400).send({ error: "You can't take away your own admin access or turn off your own account" });
-    if (losesAdmin && target.permissions.includes('users.manage') && !target.disabled && (await otherAdmins(id)) === 0)
-      return reply.code(400).send({ error: 'At least one active user must be able to manage users' });
+    const losesAdmin = (permissions && !permissions.includes('users.permissions')) || b.disabled === true;
+    if (self && b.disabled === true) return reply.code(400).send({ error: "You can't turn off your own account" });
+    if (self && losesAdmin) return reply.code(400).send({ error: "You can't take away your own Set permissions" });
+    if (losesAdmin && target.permissions.includes('users.permissions') && !target.disabled && (await otherAdmins(id)) === 0)
+      return reply.code(400).send({ error: NO_LOCKOUT });
 
     let username: string | undefined;
     if (b.username !== undefined) {
@@ -161,58 +191,120 @@ app.patch<{ Params: { id: string }; Body: { username?: string; permissions?: str
     }
     if (b.password !== undefined && String(b.password).length < 8) return reply.code(400).send({ error: 'The password needs at least 8 characters' });
 
-    const [u] = await db.query(
-      `UPDATE users SET
-         username      = coalesce($2, username),
-         permissions   = coalesce($3, permissions),
-         disabled      = coalesce($4, disabled),
-         password_hash = coalesce($5, password_hash)
-       WHERE id = $1 RETURNING ${USER_COLUMNS}`,
-      [id, username ?? null, permissions ?? null, typeof b.disabled === 'boolean' ? b.disabled : null, b.password ? hashPassword(String(b.password)) : null]);
-    // A new password or a turned-off account signs that user out everywhere (but not you, if it's your own password).
-    if (b.password || b.disabled) await db.query('DELETE FROM sessions WHERE user_id = $1 AND token <> $2', [id, req.cookies[COOKIE] ?? '']);
+    const what = [username !== undefined && username !== target.username && `renamed to "${username}"`, b.password && 'new password',
+      typeof b.disabled === 'boolean' && b.disabled !== target.disabled && (b.disabled ? 'turned off' : 'turned on'),
+      permissions && 'permissions'].filter(Boolean).join(', ');
+    const u = await logged(db, actor(req), 'user.update', `Changed user "${target.username}"${what ? `: ${what}` : ''}`, async (q) => {
+      const [u] = await q(
+        `UPDATE users SET
+           username      = coalesce($2, username),
+           permissions   = coalesce($3, permissions),
+           disabled      = coalesce($4, disabled),
+           password_hash = coalesce($5, password_hash)
+         WHERE id = $1 RETURNING ${USER_COLUMNS}`,
+        [id, username ?? null, permissions ?? null, typeof b.disabled === 'boolean' ? b.disabled : null, b.password ? hashPassword(String(b.password)) : null]);
+      // A new password or a turned-off account signs that user out everywhere (but not you, if it's your own password).
+      if (b.password || b.disabled) await q('DELETE FROM sessions WHERE user_id = $1 AND token <> $2', [id, req.cookies[COOKIE] ?? '']);
+      return u;
+    });
     app.log.info(`${req.user!.username} changed user "${target.username}"`);
     return u;
   });
 
-app.delete<{ Params: { id: string } }>('/api/users/:id', manage, async (req, reply) => {
+app.delete<{ Params: { id: string } }>('/api/users/:id', { preHandler: requirePermission('users.delete') }, async (req, reply) => {
   const id = Number(req.params.id);
   if (id === req.user!.id) return reply.code(400).send({ error: "You can't delete your own account" });
   const [target] = await db.query<{ username: string; permissions: string[]; disabled: boolean }>('SELECT username, permissions, disabled FROM users WHERE id = $1', [id]);
   if (!target) return reply.code(404).send({ error: 'No such user' });
-  if (target.permissions.includes('users.manage') && !target.disabled && (await otherAdmins(id)) === 0)
-    return reply.code(400).send({ error: 'At least one active user must be able to manage users' });
-  await db.query('DELETE FROM users WHERE id = $1', [id]);
+  if (target.permissions.includes('users.permissions') && !target.disabled && (await otherAdmins(id)) === 0)
+    return reply.code(400).send({ error: NO_LOCKOUT });
+  await logged(db, actor(req), 'user.delete', `Deleted user "${target.username}"`, (q) => q('DELETE FROM users WHERE id = $1', [id]));
   app.log.info(`${req.user!.username} deleted user "${target.username}"`);
   return { ok: true };
 });
 
-// ---- Travel: stable-masters and their routes (needs data.view) ----------------
-app.get('/api/travel', { preHandler: requirePermission('data.view') }, async () => {
+// ---- Travel: stable-masters and their routes ----------------------------------
+app.get('/api/travel', { preHandler: requirePermission('stablemasters.view') }, async () => {
   const [imp] = await db.query<{ imported_at: string; details: Record<string, unknown> }>(
     "SELECT imported_at, details FROM data_imports WHERE source = 'travel'");
   return {
     source: imp ? { importedAt: imp.imported_at, ...imp.details } : null,
-    locations: await db.query('SELECT id, name, swift, allow_paper_items AS "allowPaperItems", imported_at AS "importedAt" FROM travel_locations'),
+    locations: await db.query('SELECT id, rb_id AS "rbId", name, swift, allow_paper_items AS "allowPaperItems", imported_at AS "importedAt" FROM travel_locations'),
     npcs: await db.query(
-      `SELECT id, name, title, kind, location_id AS "locationId", web_id AS "webId", must_be_discovered AS "mustBeDiscovered",
+      `SELECT id, rb_id AS "rbId", name, title, kind, location_id AS "locationId", web_id AS "webId", must_be_discovered AS "mustBeDiscovered",
               imported_at AS "importedAt"
        FROM travel_npcs ORDER BY id`),
     routes: await db.query(
-      `SELECT web_id AS "webId", to_location_id AS "toId", name, cost_copper AS cost, min_level AS "minLevel",
+      `SELECT rb_id AS "rbId", web_id AS "webId", to_location_id AS "toId", name, cost_copper AS cost, min_level AS "minLevel",
               imported_at AS "importedAt"
        FROM travel_routes ORDER BY id`),
   };
 });
 
-// Importers page: replace the travel data with what the browser read from the game files (needs data.import).
-app.post('/api/travel/import', { preHandler: requirePermission('data.import'), bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
+// Importers page: update the travel data from what the browser read from the game files.
+app.post('/api/travel/import', { preHandler: requirePermission('stablemasters.import'), bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
   const body = req.body as TravelData & { source?: string };
   const problems = validateTravel(body);
   if (problems.length) return reply.code(400).send({ error: `The data didn't pass the server's checks: ${problems.join('; ')}` });
-  const details = await replaceTravel(db, body, { method: 'Importers page', importedBy: req.user!.username, files: String(body.source ?? '').slice(0, 200) });
-  app.log.info(`${req.user!.username} imported travel data: ${details.npcs} NPCs, ${details.routes} routes`);
-  return { ok: true, details };
+  const files = String(body.source ?? '').slice(0, 200);
+  const result = await logged(db, actor(req), 'data.import', `Imported stable-masters from the LOTRO data files${files ? ` (${files})` : ''}`,
+    async (q, eventId) => {
+      const details = await replaceTravel(q, body, { method: 'Importers page', importedBy: req.user!.username, files });
+      return { details, changes: await changeCounts(q, eventId), eventId };
+    }, { gameDataDate: body.gameDataDate, files });
+  app.log.info(`${req.user!.username} imported travel data: ${JSON.stringify(result.changes)}`);
+  return { ok: true, ...result };
+});
+
+// ---- Activity log ------------------------------------------------------------------------------------------------
+// Each user sees the events their Activity log permissions cover: data changes, user changes and/or sign-ins.
+const LOG_PERMS: Permission[] = ['logs.data', 'logs.users', 'logs.signins'];
+const EVENT_KIND = `(CASE WHEN e.action LIKE 'auth.%' THEN 'logs.signins' WHEN e.action LIKE 'user.%' THEN 'logs.users' ELSE 'logs.data' END)`;
+const allowedLogs = (req: FastifyRequest) => LOG_PERMS.filter((p) => can(req, p));
+const logs = { preHandler: requirePermission(...LOG_PERMS) };
+
+app.get<{ Querystring: { kind?: string; who?: string; q?: string; before?: string; limit?: string } }>('/api/logs', logs, async (req) => {
+  const allowed = allowedLogs(req);
+  const kinds = req.query.kind ? allowed.filter((k) => k === req.query.kind) : allowed;
+  const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+  const params: unknown[] = [kinds];
+  const where = [`${EVENT_KIND} = ANY($1)`];
+  if (req.query.who) { params.push(req.query.who); where.push(`e.username = $${params.length}`); }
+  if (req.query.before) { params.push(Number(req.query.before)); where.push(`e.id < $${params.length}`); }
+  const text = String(req.query.q ?? '').trim();
+  if (text) {
+    // An RB number finds every event that touched that record; other text searches the summary, user and record names.
+    params.push(text);
+    const p = `$${params.length}`;
+    where.push(/^rb\d+$/i.test(text)
+      ? `EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.rb_id = upper(${p}))`
+      : `(e.summary ILIKE '%' || ${p} || '%' OR e.username ILIKE '%' || ${p} || '%'
+          OR EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.label ILIKE '%' || ${p} || '%'))`);
+  }
+  params.push(limit + 1);
+  const rows = await db.query(
+    `SELECT e.id, e.at, e.user_id AS "userId", e.username, e.action, e.summary, e.ip, e.details, ${EVENT_KIND} AS kind,
+            coalesce(c.added, 0) AS added, coalesce(c.changed, 0) AS changed, coalesce(c.removed, 0) AS removed
+     FROM audit_events e
+     LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE op = 'added')::int AS added, count(*) FILTER (WHERE op = 'changed')::int AS changed,
+                               count(*) FILTER (WHERE op = 'removed')::int AS removed FROM audit_changes WHERE event_id = e.id) c ON true
+     WHERE ${where.join(' AND ')} ORDER BY e.id DESC LIMIT $${params.length}`, params);
+  const people = await db.query<{ username: string }>(
+    `SELECT DISTINCT e.username FROM audit_events e WHERE ${EVENT_KIND} = ANY($1) ORDER BY e.username`, [allowed]);
+  return { events: rows.slice(0, limit), more: rows.length > limit, kinds: allowed, people: people.map((p) => p.username) };
+});
+
+// The records one event added, changed or removed.
+app.get<{ Params: { id: string }; Querystring: { offset?: string; op?: string } }>('/api/logs/:id/changes', logs, async (req, reply) => {
+  const [e] = await db.query<{ action: string }>('SELECT action FROM audit_events WHERE id = $1', [Number(req.params.id)]);
+  if (!e) return reply.code(404).send({ error: 'No such event' });
+  if (!can(req, logPermissionFor(e.action))) return reply.code(403).send(DENIED);
+  const offset = Math.max(Number(req.query.offset) || 0, 0);
+  const op = ['added', 'changed', 'removed'].includes(String(req.query.op)) ? String(req.query.op) : null;
+  const changes = await db.query(
+    `SELECT id, table_name AS "table", rb_id AS "rbId", label, op, before, after FROM audit_changes
+     WHERE event_id = $1 AND ($2::text IS NULL OR op = $2) ORDER BY id LIMIT 201 OFFSET $3`, [Number(req.params.id), op, offset]);
+  return { changes: changes.slice(0, 200), more: changes.length > 200 };
 });
 
 // ---- Web UI -----------------------------------------------------------------

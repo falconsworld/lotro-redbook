@@ -57,8 +57,11 @@ function StableMasterImporter() {
     if (!result?.data) return;
     setImporting(true); setError(null);
     try {
-      const r = await api<{ details: { npcs: number; routes: number; locations: number } }>('/travel/import', { body: result.data });
-      setImported(`Imported ${r.details.npcs.toLocaleString()} travel NPCs, ${r.details.locations.toLocaleString()} places and ${r.details.routes.toLocaleString()} routes.`);
+      const r = await api<{ details: { npcs: number; routes: number; locations: number }; changes: { added: number; changed: number; removed: number } }>(
+        '/travel/import', { body: result.data });
+      const c = r.changes, n = (v: number) => v.toLocaleString();
+      setImported(`Imported ${n(r.details.npcs)} travel NPCs, ${n(r.details.locations)} places and ${n(r.details.routes)} routes: `
+        + (c.added + c.changed + c.removed ? `${n(c.added)} records added, ${n(c.changed)} changed and ${n(c.removed)} removed. Every change is in the Activity log.` : 'nothing had changed.'));
     } catch (e) { setError((e as Error).message); } finally { setImporting(false); }
   }
 

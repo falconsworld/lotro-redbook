@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Db } from './db.js';
+import { logged, SYSTEM } from './audit.js';
+import type { Db, Query } from './db.js';
 
 const seedDir = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'seed');
 
@@ -44,25 +45,48 @@ export function validateTravel(d: any): string[] {
   return problems.slice(0, 20);
 }
 
-/** Replaces the travel tables with `data`, in one transaction, and records where it came from. */
-export async function replaceTravel(db: Db, data: TravelData, details: Record<string, unknown>): Promise<Record<string, unknown>> {
+/**
+ * Makes the travel tables match `data`, inside the caller's transaction. Records are matched on the game's own ids
+ * (routes on web + route), so a record that is still in the game keeps its Red Book number; new ones are added and
+ * ones the game no longer has are removed. Every record in `data` gets the import time. Each add, change and removal
+ * goes into the activity log through the tables' triggers.
+ */
+export async function replaceTravel(q: Query, data: TravelData, details: Record<string, unknown>): Promise<Record<string, unknown>> {
   const all = { ...details, extractedAt: data.extractedAt, gameDataDate: data.gameDataDate, npcs: data.masters.length, locations: data.locations.length, routes: data.routes.length };
-  const lit = (v: unknown) => `'${JSON.stringify(v).replace(/'/g, "''")}'::jsonb`;
-  // One statement per table, reading rows straight out of the JSON (works the same in Postgres and PGlite).
-  await db.exec(`BEGIN;
-    DELETE FROM travel_routes; DELETE FROM travel_npcs; DELETE FROM travel_locations;
-    INSERT INTO travel_locations (id, name, swift, allow_paper_items)
-      SELECT id, coalesce(name, '(unnamed)'), coalesce(swift, false), coalesce("allowPaperItems", false)
-      FROM jsonb_to_recordset(${lit(data.locations)}) AS x(id bigint, name text, swift boolean, "allowPaperItems" boolean);
-    INSERT INTO travel_npcs (id, name, title, kind, location_id, web_id, must_be_discovered)
-      SELECT id, name, title, kind, "locationId", "webId", coalesce("mustBeDiscovered", false)
-      FROM jsonb_to_recordset(${lit(data.masters)}) AS x(id bigint, name text, title text, kind text, "locationId" bigint, "webId" bigint, "mustBeDiscovered" boolean);
-    INSERT INTO travel_routes (web_id, from_location_id, to_location_id, route_id, name, cost_copper, min_level)
-      SELECT "webId", "fromId", "toId", "routeId", name, cost, "minLevel"
-      FROM jsonb_to_recordset(${lit(data.routes)}) AS x("webId" bigint, "fromId" bigint, "toId" bigint, "routeId" bigint, name text, cost integer, "minLevel" integer);
-    INSERT INTO data_imports (source, checksum, imported_at, details) VALUES ('travel', '-', now(), ${lit(all)})
-      ON CONFLICT (source) DO UPDATE SET checksum = EXCLUDED.checksum, imported_at = EXCLUDED.imported_at, details = EXCLUDED.details;
-    COMMIT;`);
+  const L = JSON.stringify(data.locations), N = JSON.stringify(data.masters), R = JSON.stringify(data.routes);
+  // Rows are read straight out of the JSON (works the same in Postgres and PGlite). Existing records are updated first
+  // and only new ones inserted, so a Red Book number is only drawn for a record that is really new.
+  const locX = `jsonb_to_recordset($1::jsonb) AS x(id bigint, name text, swift boolean, "allowPaperItems" boolean)`;
+  await q(`UPDATE travel_locations t SET name = coalesce(x.name, '(unnamed)'), swift = coalesce(x.swift, false),
+      allow_paper_items = coalesce(x."allowPaperItems", false), imported_at = now()
+    FROM ${locX} WHERE x.id = t.id`, [L]);
+  await q(`INSERT INTO travel_locations (id, name, swift, allow_paper_items, imported_at)
+    SELECT id, coalesce(name, '(unnamed)'), coalesce(swift, false), coalesce("allowPaperItems", false), now()
+    FROM ${locX} WHERE NOT EXISTS (SELECT 1 FROM travel_locations t WHERE t.id = x.id) ORDER BY name, id`, [L]);
+
+  const npcX = `jsonb_to_recordset($1::jsonb) AS x(id bigint, name text, title text, kind text, "locationId" bigint, "webId" bigint, "mustBeDiscovered" boolean)`;
+  await q(`UPDATE travel_npcs t SET name = x.name, title = x.title, kind = x.kind, location_id = x."locationId", web_id = x."webId",
+      must_be_discovered = coalesce(x."mustBeDiscovered", false), imported_at = now()
+    FROM ${npcX} WHERE x.id = t.id`, [N]);
+  await q(`INSERT INTO travel_npcs (id, name, title, kind, location_id, web_id, must_be_discovered, imported_at)
+    SELECT id, name, title, kind, "locationId", "webId", coalesce("mustBeDiscovered", false), now()
+    FROM ${npcX} WHERE NOT EXISTS (SELECT 1 FROM travel_npcs t WHERE t.id = x.id) ORDER BY name, id`, [N]);
+
+  const routeX = `jsonb_to_recordset($1::jsonb) AS x("webId" bigint, "fromId" bigint, "toId" bigint, "routeId" bigint, name text, cost integer, "minLevel" integer)`;
+  await q(`UPDATE travel_routes t SET from_location_id = x."fromId", to_location_id = x."toId", name = x.name, cost_copper = x.cost,
+      min_level = x."minLevel", imported_at = now()
+    FROM ${routeX} WHERE x."webId" = t.web_id AND x."routeId" = t.route_id`, [R]);
+  await q(`INSERT INTO travel_routes (web_id, from_location_id, to_location_id, route_id, name, cost_copper, min_level, imported_at)
+    SELECT "webId", "fromId", "toId", "routeId", name, cost, "minLevel", now()
+    FROM ${routeX} WHERE NOT EXISTS (SELECT 1 FROM travel_routes t WHERE t.web_id = x."webId" AND t.route_id = x."routeId") ORDER BY "webId", "routeId"`, [R]);
+
+  await q(`DELETE FROM travel_routes t WHERE NOT EXISTS (
+    SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS x("webId" bigint, "routeId" bigint) WHERE x."webId" = t.web_id AND x."routeId" = t.route_id)`, [R]);
+  await q(`DELETE FROM travel_npcs t WHERE NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS x(id bigint) WHERE x.id = t.id)`, [N]);
+  await q(`DELETE FROM travel_locations t WHERE NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS x(id bigint) WHERE x.id = t.id)`, [L]);
+  await q(`INSERT INTO data_imports (source, checksum, imported_at, details) VALUES ('travel', '-', now(), $1::jsonb)
+    ON CONFLICT (source) DO UPDATE SET checksum = EXCLUDED.checksum, imported_at = EXCLUDED.imported_at, details = EXCLUDED.details`,
+    [JSON.stringify(all)]);
   return all;
 }
 
@@ -81,9 +105,12 @@ export async function importTravel(db: Db, log: (msg: string) => void): Promise<
   const data = JSON.parse(raw.toString('utf8'));
   const problems = validateTravel(data);
   if (problems.length) { log(`Bundled travel data not loaded: ${problems.join('; ')}`); return; }
-  const d = await replaceTravel(db, data, { method: 'bundled file' });
-  await db.query(
-    `INSERT INTO data_imports (source, checksum, imported_at) VALUES ('travel-seed', $1, now())
-     ON CONFLICT (source) DO UPDATE SET checksum = EXCLUDED.checksum, imported_at = EXCLUDED.imported_at`, [checksum]);
+  const d = await logged(db, SYSTEM, 'data.import', 'Loaded stable-masters from the bundled data file', async (q) => {
+    const d = await replaceTravel(q, data, { method: 'bundled file' });
+    await q(
+      `INSERT INTO data_imports (source, checksum, imported_at) VALUES ('travel-seed', $1, now())
+       ON CONFLICT (source) DO UPDATE SET checksum = EXCLUDED.checksum, imported_at = EXCLUDED.imported_at`, [checksum]);
+    return d;
+  }, { method: 'bundled file', gameDataDate: data.gameDataDate });
   log(`Loaded travel data: ${d.npcs} NPCs, ${d.locations} locations, ${d.routes} routes (game data of ${d.gameDataDate})`);
 }

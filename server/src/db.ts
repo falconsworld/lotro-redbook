@@ -3,9 +3,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
+export type Query = <T = any>(sql: string, params?: unknown[]) => Promise<T[]>;
+
 export interface Db {
-  query<T = any>(sql: string, params?: unknown[]): Promise<T[]>;
+  query: Query;
   exec(sql: string): Promise<void>;
+  /** Runs `fn` in one transaction on one connection: all of it is saved, or none of it. */
+  tx<T>(fn: (q: Query) => Promise<T>): Promise<T>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -34,6 +38,20 @@ export async function openDb(): Promise<Db> {
       exec: async (sql) => {
         await pool.query(sql);
       },
+      tx: async (fn) => {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const out = await fn(async (sql, params) => (await client.query(sql, params as any[])).rows);
+          await client.query('COMMIT');
+          return out;
+        } catch (e) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw e;
+        } finally {
+          client.release();
+        }
+      },
     };
   }
   const { PGlite } = await import('@electric-sql/pglite');
@@ -46,6 +64,7 @@ export async function openDb(): Promise<Db> {
     exec: async (sql) => {
       await db.exec(sql);
     },
+    tx: (fn) => db.transaction((t) => fn(async (sql, params) => (await t.query(sql, params as any[])).rows as any[])),
   };
 }
 
@@ -64,7 +83,14 @@ export async function migrate(db: Db): Promise<void> {
   for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
     if (done.has(f)) continue;
     const sql = fs.readFileSync(path.join(dir, f), 'utf8');
-    await db.exec(`BEGIN;\n${sql}\nINSERT INTO migrations (name) VALUES ('${f.replace(/'/g, "''")}');\nCOMMIT;`);
+    // Records an update changes show in the activity log as done by the system, named after the update.
+    const name = f.replace(/'/g, "''");
+    await db.exec(`BEGIN;
+SELECT set_config('redbook.actor', 'system', true), set_config('redbook.action', 'system.update', true),
+       set_config('redbook.summary', 'Updated the database (${name})', true);
+${sql}
+INSERT INTO migrations (name) VALUES ('${name}');
+COMMIT;`);
     console.log(`Applied migration ${f}`);
   }
 }

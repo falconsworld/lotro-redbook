@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, Import, LogOut, Moon, ShieldCheck, Sun, Waypoints, type LucideIcon } from 'lucide-react';
+import { BookOpen, Import, LogOut, Moon, ScrollText, Sun, Users, Waypoints, type LucideIcon } from 'lucide-react';
 import { api, cn, useHashRoute } from './lib';
 import Login from './pages/Login';
 import Welcome from './pages/Welcome';
-import Admin from './pages/Admin';
+import UserMaintenance from './pages/UserMaintenance';
+import Activity from './pages/Activity';
 import Travel from './pages/Travel';
 import Importers from './pages/Importers';
 
@@ -25,18 +26,24 @@ export default function App() {
   return <Shell user={auth.user} version={auth.version} onSignOut={async () => { await api('/auth/logout', { method: 'POST' }); void loadAuth(); }} />;
 }
 
-// New sections of the book get a line here and a case in Shell's page switch. `perm` hides it from users without it.
-const NAV: { to: string; label: string; icon: LucideIcon; perm?: string }[] = [
+const USER_PERMS = ['users.view', 'users.add', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
+const LOG_PERMS = ['logs.data', 'logs.users', 'logs.signins'];
+
+// New sections of the book get a line here and a case in Shell's page switch. A section with `perms` shows only to
+// users who have at least one of them.
+const NAV: { to: string; label: string; icon: LucideIcon; perms?: string[] }[] = [
   { to: '/', label: 'Welcome', icon: BookOpen },
-  { to: '/stable-masters', label: 'Stable-masters', icon: Waypoints, perm: 'data.view' },
-  { to: '/importers', label: 'Importers', icon: Import, perm: 'data.import' },
-  { to: '/admin', label: 'Admin', icon: ShieldCheck, perm: 'users.manage' },
+  { to: '/stable-masters', label: 'Stable-masters', icon: Waypoints, perms: ['stablemasters.view'] },
+  { to: '/importers', label: 'Importers', icon: Import, perms: ['stablemasters.import'] },
+  { to: '/user-maintenance', label: 'User Maintenance', icon: Users, perms: USER_PERMS },
+  { to: '/activity', label: 'Activity log', icon: ScrollText, perms: LOG_PERMS },
 ];
+const OLD_ROUTES: Record<string, string> = { '/admin': '/user-maintenance' };
 
 function Shell({ user, version, onSignOut }: { user: Me; version: string; onSignOut: () => void }) {
   const [route, go] = useHashRoute();
-  const nav = NAV.filter((n) => !n.perm || user.permissions.includes(n.perm));
-  const page = nav.find((n) => n.to === route)?.to ?? '/';
+  const nav = NAV.filter((n) => !n.perms || n.perms.some((p) => user.permissions.includes(p)));
+  const page = nav.find((n) => n.to === (OLD_ROUTES[route] ?? route))?.to ?? '/';
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'));
   const toggleTheme = () => {
     const next = !dark;
@@ -83,7 +90,11 @@ function Shell({ user, version, onSignOut }: { user: Me; version: string; onSign
           </div>
         </header>
         <main className="flex-1 overflow-y-auto p-6 md:p-10">
-          {page === '/admin' ? <Admin me={user} /> : page === '/stable-masters' ? <Travel /> : page === '/importers' ? <Importers /> : <Welcome username={user.username} />}
+          {page === '/user-maintenance' ? <UserMaintenance me={user} />
+            : page === '/activity' ? <Activity />
+            : page === '/stable-masters' ? <Travel />
+            : page === '/importers' ? <Importers />
+            : <Welcome username={user.username} />}
         </main>
       </div>
     </div>
