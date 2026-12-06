@@ -4,7 +4,7 @@ import { api, ago, cn } from '../lib';
 import { Badge, Button, Card, Input } from '../ui';
 
 interface Event {
-  id: number; rbId: string; at: string; userId: number | null; username: string; action: string; summary: string; ip: string | null; sessionId: string | null;
+  id: number; logNo: string; at: string; userId: number | null; username: string; action: string; summary: string; sessionId: string | null;
   details: Record<string, unknown>; kind: string; added: number; changed: number; removed: number;
 }
 interface Change { id: number; table: string; rbId: string; label: string | null; op: 'added' | 'changed' | 'removed'; before: Record<string, unknown> | null; after: Record<string, unknown> | null }
@@ -76,7 +76,7 @@ export default function Activity() {
       <div className="mt-6 flex flex-wrap gap-2">
         <div className="relative min-w-60 flex-1">
           <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
-          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search, or type an RB number (an entry or a record's history) or a session ID (S-…)" className="pl-9" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search, or type a record's RB number, an entry number (L…) or a session ID (S-…)" className="pl-9" />
         </div>
         {(page?.kinds.length ?? 0) > 1 && (
           <select aria-label="Kind of activity" value={kind} onChange={(e) => setKind(e.target.value)} className={select}>
@@ -97,9 +97,10 @@ export default function Activity() {
           <thead>
             <tr className="border-b text-left text-xs text-muted-foreground">
               <th className="w-8" />
-              <th className="px-3 py-3 font-medium">RB number</th>
+              <th className="px-3 py-3 font-medium">Entry</th>
               <th className="px-3 py-3 font-medium">When</th>
               <th className="px-3 py-3 font-medium">Who</th>
+              <th className="px-3 py-3 font-medium">Session</th>
               <th className="px-3 py-3 font-medium">What</th>
               <th className="px-3 py-3 text-right font-medium">Records</th>
             </tr>
@@ -130,19 +131,20 @@ function EventRow({ e, n, isOpen, onToggle, onRecord, onSession }:
     <>
       <tr onClick={n ? onToggle : undefined} className={cn('border-b', n > 0 && 'cursor-pointer hover:bg-muted/40', isOpen && 'bg-muted/40')}>
         <td className="pl-3 text-muted-foreground">{n ? (isOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />) : null}</td>
-        <td className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-muted-foreground">{e.rbId}</td>
+        <td className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-muted-foreground">{e.logNo}</td>
         <td className="px-3 py-2.5 whitespace-nowrap" title={when(e.at)}>
           <div>{when(e.at)}</div>
           <div className="text-xs text-muted-foreground">{ago(e.at)}</div>
         </td>
         <td className="px-3 py-2.5 whitespace-nowrap">
           <div className="font-medium">{e.username}</div>
-          {e.ip && <div className="text-xs text-muted-foreground">{e.ip}</div>}
-          {e.sessionId && (
+        </td>
+        <td className="px-3 py-2.5 whitespace-nowrap">
+          {e.sessionId ? (
             <button type="button" title={`Show everything session ${e.sessionId} did${agent ? `\n${agent}` : ''}`}
               onClick={(ev) => { ev.stopPropagation(); onSession(e.sessionId!); }}
               className="cursor-pointer font-mono text-xs text-primary hover:underline">{e.sessionId}</button>
-          )}
+          ) : <span className="text-xs text-muted-foreground">-</span>}
         </td>
         <td className="px-3 py-2.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -160,7 +162,7 @@ function EventRow({ e, n, isOpen, onToggle, onRecord, onSession }:
       {isOpen && (
         <tr className="border-b bg-muted/20">
           <td />
-          <td colSpan={5} className="px-3 pt-2 pb-4"><Changes e={e} onRecord={onRecord} /></td>
+          <td colSpan={6} className="px-3 pt-2 pb-4"><Changes e={e} onRecord={onRecord} /></td>
         </tr>
       )}
     </>

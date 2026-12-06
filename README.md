@@ -82,9 +82,10 @@ in any editor. The writer is `web/src/export.ts`; a new table's export reuses it
 ## Red Book numbers
 
 Every record gets its own number, starting with RB: RB000001, RB000002 and so on, from one counter shared by every
-table (users, places, travel NPCs, routes, and Activity log entries). The database hands it out when a record is added, whoever adds it. A number
+table (users, places, travel NPCs, routes). The database hands it out when a record is added, whoever adds it. A number
 is never reused. Imports update records in place, so a stable-master keeps its number from one import to the next.
-Search for an RB number on the Stable-masters page or in the Activity log.
+Search for an RB number on the Stable-masters page, or in the Activity log for that record's history. Activity log
+entries have their own numbers instead, from the log's own counter: L and six digits (L000123).
 
 ## Activity log
 
@@ -97,7 +98,8 @@ Search for an RB number on the Stable-masters page or in the Activity log.
 - every refused or failed request (no permission, a blocked change, bad input, a server error)
 
 Every sign-in gets a **session ID** (`S-` and 8 characters), separate from the secret cookie. Each entry it makes
-carries that ID, and a sign-in also records the browser and address. Click a session ID, or type it in the search
+carries that ID, shown in its own Session column, and a sign-in also records the browser. Visitor IP addresses are
+kept in the database for security but never shown in the log. Click a session ID, or type it in the search
 box, to see everything that sign-in did, which tells apart several people using one account such as redbook. Your
 own session ID shows under your name at the bottom of the menu.
 

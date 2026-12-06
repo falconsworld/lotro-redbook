@@ -443,6 +443,8 @@ app.post('/api/travel/import', { preHandler: requirePermission('stablemasters.im
 // ---- Activity log ------------------------------------------------------------------------------------------------
 // Each user sees the events their Activity log permissions cover: data changes, user changes and/or sign-ins.
 const LOG_PERMS: Permission[] = ['logs.data', 'logs.users', 'logs.signins'];
+/** A log entry's own number, L and six digits (L000123), from the log's counter. RB numbers are for records only. */
+const LOG_NO = `'L' || lpad(e.id::text, 6, '0')`;
 const EVENT_KIND = `(CASE WHEN e.action LIKE 'auth.%' THEN 'logs.signins' WHEN e.action LIKE 'user.%' THEN 'logs.users' ELSE 'logs.data' END)`;
 const allowedLogs = (req: FastifyRequest) => LOG_PERMS.filter((p) => can(req, p));
 const logs = { preHandler: requirePermission(...LOG_PERMS) };
@@ -465,14 +467,14 @@ app.get<{ Querystring: { kind?: string; who?: string; session?: string; q?: stri
     // An RB number finds that log entry, or every entry that touched that record; other text searches the summary, user and record names.
     params.push(text);
     const p = `$${params.length}`;
-    where.push(/^s-[a-z0-9]{8}$/i.test(text) ? `e.session_id = upper(${p})` : /^rb\d+$/i.test(text)
-      ? `(e.rb_id = upper(${p}) OR EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.rb_id = upper(${p})))`
+    where.push(/^s-[a-z0-9]{8}$/i.test(text) ? `e.session_id = upper(${p})` : /^l\d+$/i.test(text) ? `e.id = substr(${p}, 2)::bigint` : /^rb\d+$/i.test(text)
+      ? `EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.rb_id = upper(${p}))`
       : `(e.summary ILIKE '%' || ${p} || '%' OR e.username ILIKE '%' || ${p} || '%'
           OR EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.label ILIKE '%' || ${p} || '%'))`);
   }
   params.push(limit + 1);
   const rows = await db.query(
-    `SELECT e.id, e.rb_id AS "rbId", e.at, e.user_id AS "userId", e.username, e.action, e.summary, e.ip, e.session_id AS "sessionId", e.details, ${EVENT_KIND} AS kind,
+    `SELECT e.id, ${LOG_NO} AS "logNo", e.at, e.user_id AS "userId", e.username, e.action, e.summary, e.session_id AS "sessionId", e.details, ${EVENT_KIND} AS kind,
             coalesce(c.added, 0) AS added, coalesce(c.changed, 0) AS changed, coalesce(c.removed, 0) AS removed
      FROM audit_events e
      LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE op = 'added')::int AS added, count(*) FILTER (WHERE op = 'changed')::int AS changed,
@@ -485,10 +487,10 @@ app.get<{ Querystring: { kind?: string; who?: string; session?: string; q?: stri
 
 // The records one event added, changed or removed.
 app.get<{ Params: { id: string }; Querystring: { offset?: string; op?: string } }>('/api/logs/:id/changes', logs, async (req, reply) => {
-  const [e] = await db.query<{ action: string; rb_id: string }>('SELECT action, rb_id FROM audit_events WHERE id = $1', [Number(req.params.id)]);
+  const [e] = await db.query<{ action: string; log_no: string }>(`SELECT e.action, ${LOG_NO} AS log_no FROM audit_events e WHERE e.id = $1`, [Number(req.params.id)]);
   if (!e) return reply.code(404).send({ error: 'No such event' });
   if (!can(req, logPermissionFor(e.action))) return reply.code(403).send(DENIED);
-  await logView(req, 'auth.view_log', `Opened log entry ${e.rb_id}`, { entry: e.rb_id });
+  await logView(req, 'auth.view_log', `Opened log entry ${e.log_no}`, { entry: e.log_no });
   const offset = Math.max(Number(req.query.offset) || 0, 0);
   const op = ['added', 'changed', 'removed'].includes(String(req.query.op)) ? String(req.query.op) : null;
   const changes = await db.query(
