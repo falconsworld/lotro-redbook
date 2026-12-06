@@ -88,10 +88,18 @@ Search for an RB number on the Stable-masters page or in the Activity log.
 
 ## Activity log
 
-**Activity log** lists everything anyone did and who did it, newest first:
+**Activity log** lists everything anyone did, who did it and from which session, newest first:
 - sign-ins, sign-outs, failed sign-ins and password changes
-- users added, changed and deleted
-- imports
+- users added, changed and deleted, and access requests
+- imports and exports
+- what each session looked at: the stable-masters, the user list, the Activity log and its entries (the same view
+  from the same session is logged once a minute at most)
+- every refused or failed request (no permission, a blocked change, bad input, a server error)
+
+Every sign-in gets a **session ID** (`S-` and 8 characters), separate from the secret cookie. Each entry it makes
+carries that ID, and a sign-in also records the browser and address. Click a session ID, or type it in the search
+box, to see everything that sign-in did, which tells apart several people using one account such as redbook. Your
+own session ID shows under your name at the bottom of the menu.
 
 Open an entry to see each record it added, changed or removed, with the old and new values. Database triggers write the
 record changes, so a change made any other way (an app update, or SQL typed straight into the database) shows up too.
@@ -119,15 +127,17 @@ To add a permission, add a line to `server/src/permissions.ts` with its group, a
 ### Protected accounts
 
 Two accounts are protected: **falcon** (the owner) and **redbook**, and on a new install, the first account created.
-A protected account always has every permission, including ones added later (the server fills them in at each
+A protected account always has every permission (redbook: all but two, see below), including ones added later (the server fills them in at each
 start). Nobody can change its permissions, turn it off or delete it, and only the account itself can change its
 username or password. User Maintenance shows a lock beside it. Only the database can mark or unmark one
 (`users.protected`).
 
-**redbook** is a shared account created by migration `012`, with the password `redbook`. It's the only account allowed
-a password shorter than 8 characters (`users.password_exempt`). The site is public, so anyone who guesses redbook's
-password gets every permission, and nobody can turn the account off from the site. To take its access away, run
-`UPDATE users SET protected = false, password_exempt = false, disabled = true WHERE username = 'redbook';` against the database.
+**redbook** is the shared demo account, created by migration `012` with the password `redbook` (the only password
+under 8 characters, `users.password_exempt`). Many people can be signed in to it at once; each sign-in has its own
+session ID in the Activity log. It's a demo account (`users.demo`): it has every permission except Delete users and
+Reset passwords, and nobody can change its name or password, itself included, so one visitor can't lock the others
+out. It can still add users, set permissions and turn other accounts off (but not falcon). To take its access away,
+run `UPDATE users SET protected = false, demo = false, disabled = true WHERE username = 'redbook';` against the database.
 
 ### Access requests
 
@@ -201,7 +211,7 @@ http://localhost:5174.
 | PUT | `/api/settings/registration` | `{ enabled }`: turns access requests on or off (Approve access requests) |
 | GET | `/api/travel` | `{ source, locations, npcs, routes }` (View stable-masters) |
 | POST | `/api/travel/export` | `{ rows, columns, file }`: records an export in the Activity log (Export stable-masters) |
-| GET | `/api/logs` | `?kind=&who=&q=&before=`: events, newest first (Activity log permissions) |
+| GET | `/api/logs` | `?kind=&who=&session=&q=&before=`: events, newest first, each with its `sessionId` (Activity log permissions) |
 | GET | `/api/logs/:id/changes` | `?op=&offset=`: the records one event touched |
 | POST | `/api/travel/import` | `{ locations, masters, routes, ... }`: checks it, then updates the travel data (Import stable-masters) |
 

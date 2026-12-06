@@ -14,9 +14,9 @@ export const PERMISSIONS = [
   { key: 'users.delete', group: 'Users', short: 'Delete', label: 'Delete users', description: 'Delete other users for good. Their past actions stay in the activity log.' },
   { key: 'users.permissions', group: 'Users', short: 'Permissions', label: 'Set permissions', description: 'Give and take away any permission, this one included. At least one active user always keeps it.' },
 
-  { key: 'logs.data', group: 'Activity log', short: 'Data', label: 'See data changes', description: 'See imports and other data changes, with every record they added, changed or removed.' },
-  { key: 'logs.users', group: 'Activity log', short: 'Users', label: 'See user changes', description: 'See users being added, changed and deleted, and who did it.' },
-  { key: 'logs.signins', group: 'Activity log', short: 'Sign-ins', label: 'See sign-ins', description: 'See sign-ins, sign-outs, failed sign-ins and password changes.' },
+  { key: 'logs.data', group: 'Activity log', short: 'Data', label: 'See data changes', description: 'See imports, exports and other data changes, with every record they added, changed or removed, and who viewed the stable-masters.' },
+  { key: 'logs.users', group: 'Activity log', short: 'Users', label: 'See user changes', description: 'See users being added, changed and deleted, who did it, and who viewed the user list.' },
+  { key: 'logs.signins', group: 'Activity log', short: 'Sign-ins', label: 'See sign-ins', description: 'See sign-ins, sign-outs, failed sign-ins, password changes, and who looked at the Activity log.' },
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number]['key'];

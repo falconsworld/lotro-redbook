@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,15 +24,20 @@ const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true';
 const db = await openDb();
 await migrate(db);
 await db.query('DELETE FROM sessions WHERE expires_at < now()');
-// Protected accounts always hold every permission, including ones added since the last start.
-await logged(db, SYSTEM, 'system.update', 'Gave protected accounts every permission', (q) =>
-  q('UPDATE users SET permissions = $1 WHERE protected AND NOT (permissions @> $1 AND permissions <@ $1)', [ALL_PERMISSIONS]));
+// Protected accounts always hold every permission, including ones added since the last start; the demo account
+// (redbook) gets all but DEMO_DENIED.
+const DEMO_DENIED: Permission[] = ['users.delete', 'users.password'];
+const DEMO_PERMISSIONS = ALL_PERMISSIONS.filter((p) => !DEMO_DENIED.includes(p));
+await logged(db, SYSTEM, 'system.update', 'Gave protected accounts their permissions', async (q) => {
+  await q('UPDATE users SET permissions = $1 WHERE protected AND NOT demo AND NOT (permissions @> $1 AND permissions <@ $1)', [ALL_PERMISSIONS]);
+  await q('UPDATE users SET permissions = $1 WHERE protected AND demo AND NOT (permissions @> $1 AND permissions <@ $1)', [DEMO_PERMISSIONS]);
+});
 await importTravel(db, (m) => console.log(m));
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, trustProxy: true });
 await app.register(cookie);
 
-interface User { id: number; username: string; permissions: Permission[] }
+interface User { id: number; username: string; permissions: Permission[]; sessionId?: string }
 declare module 'fastify' { interface FastifyRequest { user?: User } }
 
 const can = (req: FastifyRequest, perm: Permission) => !!req.user?.permissions.includes(perm);
@@ -54,10 +60,54 @@ const clientIp = (req: FastifyRequest): string => {
 };
 
 /** The signed-in user, as the activity log records them. */
-const actor = (req: FastifyRequest): Actor => ({ userId: req.user?.id ?? null, username: req.user?.username ?? 'anonymous', ip: clientIp(req) });
+const actor = (req: FastifyRequest): Actor =>
+  ({ userId: req.user?.id ?? null, username: req.user?.username ?? 'anonymous', ip: clientIp(req), sessionId: req.user?.sessionId ?? null });
+
+/** A session's public ID, e.g. S-7K3QF9MX: shown in the Activity log. The secret cookie token is separate. */
+const SID_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const newSessionId = () => 'S-' + [...crypto.randomBytes(8)].map((b) => SID_CHARS[b % SID_CHARS.length]).join('');
+const userAgent = (req: FastifyRequest) => String(req.headers['user-agent'] ?? '').slice(0, 300);
+
+/**
+ * Logs what a session looked at (a page of data, the user list, the Activity log). The same view from the same session
+ * is logged at most once a minute, so reloading or typing in a search box doesn't flood the log.
+ */
+const recentViews = new Map<string, number>();
+async function logView(req: FastifyRequest, action: string, summary: string, details: Record<string, unknown> = {}) {
+  const key = `${req.user?.sessionId ?? clientIp(req)}|${action}|${JSON.stringify(details)}`;
+  const now = Date.now();
+  if ((recentViews.get(key) ?? 0) > now - 60_000) return;
+  recentViews.set(key, now);
+  if (recentViews.size > 5000) for (const [k, t] of recentViews) if (t < now - 60_000) recentViews.delete(k);
+  await logged(db, actor(req), action, summary, async () => {}, details);
+}
 
 // ---- Auth -------------------------------------------------------------------
 const OPEN = new Set(['/api/health', '/api/auth/state', '/api/auth/login', '/api/auth/setup', '/api/auth/register']);
+
+/**
+ * Every refused or failed API request is logged too (wrong permission, blocked change, bad input, server error), with
+ * the session it came from. The same refusal from the same session or address is logged once a minute at most.
+ * Failed sign-ins are logged by the sign-in route itself.
+ */
+app.addHook('onSend', async (req, reply, payload) => {
+  if (reply.statusCode >= 400 && typeof payload === 'string') {
+    try { (req as FastifyRequest & { errorText?: string }).errorText = String(JSON.parse(payload).error ?? '').slice(0, 200); } catch { /* not JSON */ }
+  }
+  return payload;
+});
+app.addHook('onResponse', async (req, reply) => {
+  const url = req.url.split('?')[0];
+  const status = reply.statusCode;
+  if (!url.startsWith('/api/') || status < 400) return;
+  if (url === '/api/auth/login' && (status === 401 || status === 403)) return; // logged by the route
+  const why = (req as FastifyRequest & { errorText?: string }).errorText;
+  const action = status >= 500 ? 'auth.error' : 'auth.refused';
+  try {
+    await logView(req, action, `${status >= 500 ? 'Failed' : 'Refused'}: ${req.method} ${url} (${status})${why ? `: ${why}` : ''}`,
+      { method: req.method, url, status });
+  } catch (err) { app.log.error(err); }
+});
 
 app.addHook('onRequest', async (req, reply) => {
   const url = req.url.split('?')[0];
@@ -65,17 +115,25 @@ app.addHook('onRequest', async (req, reply) => {
   const token = req.cookies[COOKIE];
   if (token) {
     const [u] = await db.query<User>(
-      `SELECT u.id, u.username, u.permissions FROM sessions s JOIN users u ON u.id = s.user_id
+      `SELECT u.id, u.username, u.permissions, s.session_id AS "sessionId", s.last_seen_at < now() - interval '1 minute' AS stale
+       FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token = $1 AND s.expires_at > now() AND NOT u.disabled AND u.status = 'active'`, [token]);
-    if (u) req.user = u;
+    if (u) {
+      const { stale, ...user } = u as User & { stale: boolean };
+      req.user = user;
+      if (stale) await db.query('UPDATE sessions SET last_seen_at = now() WHERE token = $1', [token]);
+    }
   }
   if (!req.user && !OPEN.has(url)) return reply.code(401).send({ error: 'Sign in first' });
 });
 
 const failures = new Map<string, { n: number; until: number }>();
-async function startSession(reply: FastifyReply, userId: number) {
+/** Signs `userId` in: a new session with its own public ID `sessionId` (from newSessionId). */
+async function startSession(req: FastifyRequest, reply: FastifyReply, userId: number, sessionId: string) {
   const token = newToken();
-  await db.query(`INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, now() + interval '${SESSION_DAYS} days')`, [token, userId]);
+  await db.query(
+    `INSERT INTO sessions (token, user_id, expires_at, session_id, ip, user_agent) VALUES ($1, $2, now() + interval '${SESSION_DAYS} days', $3, $4, $5)`,
+    [token, userId, sessionId, clientIp(req), userAgent(req)]);
   reply.setCookie(COOKIE, token, { path: '/', httpOnly: true, sameSite: 'lax', secure: COOKIE_SECURE, maxAge: SESSION_DAYS * 86400 });
 }
 // The built-in redbook account doesn't count: a new install still asks for the owner's account first.
@@ -102,12 +160,13 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', as
   if (!username?.trim() || !password || password.length < 8) return reply.code(400).send({ error: 'Pick a username and a password of at least 8 characters' });
   const name = username.trim();
   // The first account is the owner's, so it's protected like falcon's.
-  const u = await logged(db, { userId: null, username: name, ip: clientIp(req) }, 'auth.setup', `Created the first account, "${name}", with every permission`, async (q) =>
+  const sessionId = newSessionId();
+  const u = await logged(db, { userId: null, username: name, ip: clientIp(req), sessionId }, 'auth.setup', `Created the first account, "${name}", with every permission`, async (q) =>
     (await q<User>('INSERT INTO users (username, password_hash, permissions, last_login_at, protected) VALUES ($1, $2, $3, now(), true) RETURNING id, username, permissions',
       [name, hashPassword(password), ALL_PERMISSIONS]))[0]);
-  await startSession(reply, u.id);
+  await startSession(req, reply, u.id, sessionId);
   app.log.info(`Admin account "${u.username}" created`);
-  return { user: u };
+  return { user: { ...u, sessionId } };
 });
 
 app.post<{ Body: { username: string; password: string } }>('/api/auth/login', async (req, reply) => {
@@ -128,20 +187,25 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/login', as
   }
   failures.delete(ip);
   const who = { userId: u.id, username: u.username, ip };
-  if (u.status === 'pending') return reply.code(403).send({ error: 'Your request for access is waiting for approval. Try again once an admin has approved it.' });
+  if (u.status === 'pending') {
+    await logged(db, who, 'auth.login_refused', 'Tried to sign in, but the access request is still waiting for approval', async () => {});
+    return reply.code(403).send({ error: 'Your request for access is waiting for approval. Try again once an admin has approved it.' });
+  }
   if (u.disabled) {
     await logged(db, who, 'auth.login_refused', 'Tried to sign in, but the account is turned off', async () => {});
     return reply.code(403).send({ error: 'This account is turned off; ask an admin' });
   }
-  await startSession(reply, u.id);
-  await logged(db, who, 'auth.login', 'Signed in', (q) => q('UPDATE users SET last_login_at = now() WHERE id = $1', [u.id]));
-  return { user: { id: u.id, username: u.username, permissions: u.permissions } };
+  const sessionId = newSessionId();
+  await startSession(req, reply, u.id, sessionId);
+  await logged(db, { ...who, sessionId }, 'auth.login', `Signed in (session ${sessionId})`,
+    (q) => q('UPDATE users SET last_login_at = now() WHERE id = $1', [u.id]), { userAgent: userAgent(req) });
+  return { user: { id: u.id, username: u.username, permissions: u.permissions, sessionId } };
 });
 
 app.post('/api/auth/logout', async (req, reply) => {
   const token = req.cookies[COOKIE];
   if (token) await db.query('DELETE FROM sessions WHERE token = $1', [token]);
-  if (req.user) await logged(db, actor(req), 'auth.logout', 'Signed out', async () => {});
+  if (req.user) await logged(db, actor(req), 'auth.logout', `Signed out (session ${req.user.sessionId})`, async () => {});
   reply.clearCookie(COOKIE, { path: '/' });
   return { ok: true };
 });
@@ -151,7 +215,8 @@ const minPassword = (exempt: boolean) => (exempt ? 1 : 8);
 
 // Anyone signed in can change their own password; no permission needed.
 app.post<{ Body: { current: string; next: string } }>('/api/auth/password', async (req, reply) => {
-  const [u] = await db.query<{ password_hash: string; password_exempt: boolean }>('SELECT password_hash, password_exempt FROM users WHERE id = $1', [req.user!.id]);
+  const [u] = await db.query<{ password_hash: string; password_exempt: boolean; demo: boolean }>('SELECT password_hash, password_exempt, demo FROM users WHERE id = $1', [req.user!.id]);
+  if (u.demo) return reply.code(403).send({ error: "The demo account's password can't be changed" });
   if (!verifyPassword(req.body?.current ?? '', u.password_hash)) return reply.code(400).send({ error: 'Current password is wrong' });
   if ((req.body?.next ?? '').length < minPassword(u.password_exempt)) return reply.code(400).send({ error: 'New password needs at least 8 characters' });
   await logged(db, actor(req), 'auth.password', 'Changed their own password', async (q) => {
@@ -164,7 +229,7 @@ app.post<{ Body: { current: string; next: string } }>('/api/auth/password', asyn
 // ---- Users and permissions (Admin page) ---------------------------------------
 // Each action has its own permission; seeing the list needs any one of them.
 const USER_PERMS: Permission[] = ['users.view', 'users.add', 'users.approve', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
-const USER_COLUMNS = 'id, rb_id AS "rbId", username, permissions, disabled, protected, created_at, last_login_at, status, request_note AS "requestNote", requested_at AS "requestedAt"';
+const USER_COLUMNS = 'id, rb_id AS "rbId", username, permissions, disabled, protected, demo, created_at, last_login_at, status, request_note AS "requestNote", requested_at AS "requestedAt"';
 
 /** Enabled accounts that can set permissions, other than `exceptId`: there must always be at least one. */
 const otherAdmins = async (exceptId: number) => (await db.query<{ n: number }>(
@@ -173,7 +238,7 @@ const usernameTaken = async (name: string) =>
   (await db.query('SELECT 1 FROM users WHERE lower(username) = lower($1)', [name])).length > 0;
 const NO_LOCKOUT = 'At least one active user must be able to set permissions';
 
-app.get('/api/users', { preHandler: requirePermission(...USER_PERMS) }, async (req) => ({
+app.get('/api/users', { preHandler: requirePermission(...USER_PERMS) }, async (req) => (await logView(req, 'user.view', 'Viewed the user list'), {
   users: await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE status = 'active' ORDER BY lower(username)`),
   // Waiting requests, oldest first, for those who can approve them.
   requests: can(req, 'users.approve') ? await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE status = 'pending' ORDER BY requested_at`) : [],
@@ -200,11 +265,14 @@ app.post<{ Body: { username: string; password: string; permissions: string[] } }
 app.patch<{ Params: { id: string }; Body: { username?: string; permissions?: string[]; disabled?: boolean; password?: string } }>(
   '/api/users/:id', { preHandler: requirePermission('users.rename', 'users.password', 'users.disable', 'users.permissions') }, async (req, reply) => {
     const id = Number(req.params.id);
-    const [target] = await db.query<{ id: number; username: string; permissions: string[]; disabled: boolean; protected: boolean; password_exempt: boolean }>(
-      'SELECT id, username, permissions, disabled, protected, password_exempt FROM users WHERE id = $1', [id]);
+    const [target] = await db.query<{ id: number; username: string; permissions: string[]; disabled: boolean; protected: boolean; password_exempt: boolean; demo: boolean }>(
+      'SELECT id, username, permissions, disabled, protected, password_exempt, demo FROM users WHERE id = $1', [id]);
     if (!target) return reply.code(404).send({ error: 'No such user' });
     const b = req.body ?? {};
     const self = id === req.user!.id;
+    // The demo account can't be renamed or have its password changed, even by itself: everyone shares it.
+    if (target.demo && (b.username !== undefined || b.password !== undefined))
+      return reply.code(403).send({ error: `${target.username} is the shared demo account: its name and password can't be changed` });
     // A protected account keeps every permission, and only its owner can rename it or change its password.
     if (target.protected && (b.permissions !== undefined || b.disabled !== undefined || (!self && (b.username !== undefined || b.password !== undefined))))
       return reply.code(403).send({ error: `${target.username} is a protected account: nobody can change it` });
@@ -329,7 +397,8 @@ app.put<{ Body: { enabled?: boolean } }>('/api/settings/registration', { preHand
 });
 
 // ---- Travel: stable-masters and their routes ----------------------------------
-app.get('/api/travel', { preHandler: requirePermission('stablemasters.view') }, async () => {
+app.get('/api/travel', { preHandler: requirePermission('stablemasters.view') }, async (req) => {
+  await logView(req, 'data.view', 'Viewed the stable-masters');
   const [imp] = await db.query<{ imported_at: string; details: Record<string, unknown> }>(
     "SELECT imported_at, details FROM data_imports WHERE source = 'travel'");
   return {
@@ -378,27 +447,32 @@ const EVENT_KIND = `(CASE WHEN e.action LIKE 'auth.%' THEN 'logs.signins' WHEN e
 const allowedLogs = (req: FastifyRequest) => LOG_PERMS.filter((p) => can(req, p));
 const logs = { preHandler: requirePermission(...LOG_PERMS) };
 
-app.get<{ Querystring: { kind?: string; who?: string; q?: string; before?: string; limit?: string } }>('/api/logs', logs, async (req) => {
+app.get<{ Querystring: { kind?: string; who?: string; session?: string; q?: string; before?: string; limit?: string } }>('/api/logs', logs, async (req) => {
   const allowed = allowedLogs(req);
+  if (!req.query.before) {
+    const filters = Object.fromEntries(Object.entries({ kind: req.query.kind, who: req.query.who, session: req.query.session, q: req.query.q }).filter(([, v]) => v));
+    await logView(req, 'auth.view_log', 'Viewed the Activity log', filters);
+  }
   const kinds = req.query.kind ? allowed.filter((k) => k === req.query.kind) : allowed;
   const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
   const params: unknown[] = [kinds];
   const where = [`${EVENT_KIND} = ANY($1)`];
   if (req.query.who) { params.push(req.query.who); where.push(`e.username = $${params.length}`); }
+  if (req.query.session) { params.push(String(req.query.session).toUpperCase()); where.push(`e.session_id = $${params.length}`); }
   if (req.query.before) { params.push(Number(req.query.before)); where.push(`e.id < $${params.length}`); }
   const text = String(req.query.q ?? '').trim();
   if (text) {
     // An RB number finds that log entry, or every entry that touched that record; other text searches the summary, user and record names.
     params.push(text);
     const p = `$${params.length}`;
-    where.push(/^rb\d+$/i.test(text)
+    where.push(/^s-[a-z0-9]{8}$/i.test(text) ? `e.session_id = upper(${p})` : /^rb\d+$/i.test(text)
       ? `(e.rb_id = upper(${p}) OR EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.rb_id = upper(${p})))`
       : `(e.summary ILIKE '%' || ${p} || '%' OR e.username ILIKE '%' || ${p} || '%'
           OR EXISTS (SELECT 1 FROM audit_changes c WHERE c.event_id = e.id AND c.label ILIKE '%' || ${p} || '%'))`);
   }
   params.push(limit + 1);
   const rows = await db.query(
-    `SELECT e.id, e.rb_id AS "rbId", e.at, e.user_id AS "userId", e.username, e.action, e.summary, e.ip, e.details, ${EVENT_KIND} AS kind,
+    `SELECT e.id, e.rb_id AS "rbId", e.at, e.user_id AS "userId", e.username, e.action, e.summary, e.ip, e.session_id AS "sessionId", e.details, ${EVENT_KIND} AS kind,
             coalesce(c.added, 0) AS added, coalesce(c.changed, 0) AS changed, coalesce(c.removed, 0) AS removed
      FROM audit_events e
      LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE op = 'added')::int AS added, count(*) FILTER (WHERE op = 'changed')::int AS changed,
@@ -411,9 +485,10 @@ app.get<{ Querystring: { kind?: string; who?: string; q?: string; before?: strin
 
 // The records one event added, changed or removed.
 app.get<{ Params: { id: string }; Querystring: { offset?: string; op?: string } }>('/api/logs/:id/changes', logs, async (req, reply) => {
-  const [e] = await db.query<{ action: string }>('SELECT action FROM audit_events WHERE id = $1', [Number(req.params.id)]);
+  const [e] = await db.query<{ action: string; rb_id: string }>('SELECT action, rb_id FROM audit_events WHERE id = $1', [Number(req.params.id)]);
   if (!e) return reply.code(404).send({ error: 'No such event' });
   if (!can(req, logPermissionFor(e.action))) return reply.code(403).send(DENIED);
+  await logView(req, 'auth.view_log', `Opened log entry ${e.rb_id}`, { entry: e.rb_id });
   const offset = Math.max(Number(req.query.offset) || 0, 0);
   const op = ['added', 'changed', 'removed'].includes(String(req.query.op)) ? String(req.query.op) : null;
   const changes = await db.query(

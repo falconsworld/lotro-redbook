@@ -1,7 +1,8 @@
 import type { Db, Query } from './db.js';
 
 /** Who did something: a signed-in user, or the system (userId null). */
-export interface Actor { userId: number | null; username: string; ip?: string | null }
+/** sessionId is the sign-in session the action came from (S-XXXXXXXX), so people sharing one account can be told apart. */
+export interface Actor { userId: number | null; username: string; ip?: string | null; sessionId?: string | null }
 export const SYSTEM: Actor = { userId: null, username: 'system' };
 
 /**
@@ -10,8 +11,8 @@ export const SYSTEM: Actor = { userId: null, username: 'system' };
  */
 export async function logEvent(q: Query, who: Actor, action: string, summary: string, details: Record<string, unknown> = {}): Promise<number> {
   const [e] = await q<{ id: number }>(
-    'INSERT INTO audit_events (user_id, username, action, summary, ip, details) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
-    [who.userId, who.username, action, summary.slice(0, 500), who.ip ?? null, JSON.stringify(details)]);
+    'INSERT INTO audit_events (user_id, username, action, summary, ip, details, session_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
+    [who.userId, who.username, action, summary.slice(0, 500), who.ip ?? null, JSON.stringify(details), who.sessionId ?? null]);
   await q("SELECT set_config('redbook.event', $1, true)", [String(e.id)]);
   return Number(e.id);
 }

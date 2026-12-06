@@ -4,7 +4,7 @@ import { api, ago, cn } from '../lib';
 import { Badge, Button, Card, Input } from '../ui';
 
 interface Event {
-  id: number; rbId: string; at: string; userId: number | null; username: string; action: string; summary: string; ip: string | null;
+  id: number; rbId: string; at: string; userId: number | null; username: string; action: string; summary: string; ip: string | null; sessionId: string | null;
   details: Record<string, unknown>; kind: string; added: number; changed: number; removed: number;
 }
 interface Change { id: number; table: string; rbId: string; label: string | null; op: 'added' | 'changed' | 'removed'; before: Record<string, unknown> | null; after: Record<string, unknown> | null }
@@ -69,13 +69,14 @@ export default function Activity() {
     <div className="anim-fade mx-auto max-w-6xl">
       <h1 className="flex items-center gap-2 font-serif text-3xl font-semibold tracking-tight"><ScrollText className="size-7 text-gold" />Activity log</h1>
       <p className="mt-1 text-muted-foreground">
-        Every change to the Red Book and who made it, newest first. Open an entry to see each record it touched. Nobody can edit or delete this log.
+        Everything done in the Red Book, who did it and from which session, newest first. Click a session ID to see everything that
+        sign-in did, which tells apart people sharing one account. Open an entry to see each record it touched. Nobody can edit or delete this log.
       </p>
 
       <div className="mt-6 flex flex-wrap gap-2">
         <div className="relative min-w-60 flex-1">
           <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
-          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search, or type an RB number for that entry or a record's history" className="pl-9" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search, or type an RB number (an entry or a record's history) or a session ID (S-…)" className="pl-9" />
         </div>
         {(page?.kinds.length ?? 0) > 1 && (
           <select aria-label="Kind of activity" value={kind} onChange={(e) => setKind(e.target.value)} className={select}>
@@ -108,7 +109,8 @@ export default function Activity() {
               const n = e.added + e.changed + e.removed;
               const isOpen = open === e.id;
               return (
-                <EventRow key={e.id} e={e} n={n} isOpen={isOpen} onToggle={() => setOpen(isOpen ? null : e.id)} onRecord={(rb) => { setQ(rb); setOpen(null); }} />
+                <EventRow key={e.id} e={e} n={n} isOpen={isOpen} onToggle={() => setOpen(isOpen ? null : e.id)} onRecord={(rb) => { setQ(rb); setOpen(null); }}
+                  onSession={(sid) => { setQ(sid); setOpen(null); }} />
               );
             })}
           </tbody>
@@ -121,7 +123,9 @@ export default function Activity() {
   );
 }
 
-function EventRow({ e, n, isOpen, onToggle, onRecord }: { e: Event; n: number; isOpen: boolean; onToggle: () => void; onRecord: (rb: string) => void }) {
+function EventRow({ e, n, isOpen, onToggle, onRecord, onSession }:
+  { e: Event; n: number; isOpen: boolean; onToggle: () => void; onRecord: (rb: string) => void; onSession: (sid: string) => void }) {
+  const agent = typeof e.details?.userAgent === 'string' ? e.details.userAgent : undefined;
   return (
     <>
       <tr onClick={n ? onToggle : undefined} className={cn('border-b', n > 0 && 'cursor-pointer hover:bg-muted/40', isOpen && 'bg-muted/40')}>
@@ -134,6 +138,11 @@ function EventRow({ e, n, isOpen, onToggle, onRecord }: { e: Event; n: number; i
         <td className="px-3 py-2.5 whitespace-nowrap">
           <div className="font-medium">{e.username}</div>
           {e.ip && <div className="text-xs text-muted-foreground">{e.ip}</div>}
+          {e.sessionId && (
+            <button type="button" title={`Show everything session ${e.sessionId} did${agent ? `\n${agent}` : ''}`}
+              onClick={(ev) => { ev.stopPropagation(); onSession(e.sessionId!); }}
+              className="cursor-pointer font-mono text-xs text-primary hover:underline">{e.sessionId}</button>
+          )}
         </td>
         <td className="px-3 py-2.5">
           <div className="flex flex-wrap items-center gap-2">

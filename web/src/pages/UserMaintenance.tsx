@@ -6,7 +6,7 @@ import type { Me } from '../App';
 
 interface PermissionInfo { key: string; group: string; short: string; label: string; description: string }
 interface UserRow {
-  id: number; rbId: string; username: string; permissions: string[]; disabled: boolean; protected?: boolean; created_at: string; last_login_at: string | null;
+  id: number; rbId: string; username: string; permissions: string[]; disabled: boolean; protected?: boolean; demo?: boolean; created_at: string; last_login_at: string | null;
   status?: string; requestNote?: string | null; requestedAt?: string | null;
 }
 
@@ -193,7 +193,7 @@ export default function UserMaintenance({ me, onRequestsChanged }: { me: Me; onR
                     {has('users.permissions') && !guarded && (
                       <GroupMenu groups={groups} user={u} onToggle={toggleGroup} />
                     )}
-                    {canEdit && (!guarded || self) && <Button variant="ghost" size="sm" onClick={() => setEditing(u)}><Pencil className="size-3.5" />Edit</Button>}
+                    {canEdit && (!guarded || self) && !u.demo && <Button variant="ghost" size="sm" onClick={() => setEditing(u)}><Pencil className="size-3.5" />Edit</Button>}
                     {has('users.delete') && !self && !guarded && (
                       <Button variant="ghost" size="sm" className="text-destructive hover:bg-destructive/10 hover:text-destructive" title={`Delete ${u.username}`}
                         aria-label={`Delete ${u.username}`} onClick={() => setDeleting(u)}><Trash2 className="size-3.5" /></Button>

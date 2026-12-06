@@ -8,7 +8,7 @@ import Activity from './pages/Activity';
 import Travel from './pages/Travel';
 import Importers from './pages/Importers';
 
-export interface Me { id: number; username: string; permissions: string[] }
+export interface Me { id: number; username: string; permissions: string[]; sessionId?: string }
 interface Auth { needsSetup: boolean; user: Me | null; version: string; registration?: boolean; pendingRequests?: number }
 
 export default function App() {
@@ -75,7 +75,7 @@ function Shell({ user, version, pending, onPendingChange, onSignOut }: { user: M
         </nav>
         <div className="mt-auto border-t p-3 text-xs text-muted-foreground">
           <div className="flex items-center justify-between gap-2">
-            <span className="truncate" title={user.username}>{user.username}</span>
+            <span className="truncate" title={user.sessionId ? `${user.username}, session ${user.sessionId}` : user.username}>{user.username}{user.sessionId && <span className="ml-1.5 font-mono text-xs text-muted-foreground">{user.sessionId}</span>}</span>
             <div className="flex gap-1">
               <IconButton label={dark ? 'Light theme' : 'Dark theme'} onClick={toggleTheme}>{dark ? <Sun className="size-4" /> : <Moon className="size-4" />}</IconButton>
               <IconButton label="Sign out" onClick={onSignOut}><LogOut className="size-4" /></IconButton>
