@@ -162,7 +162,7 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', as
   // The first account is the owner's, so it's protected like falcon's.
   const sessionId = newSessionId();
   const u = await logged(db, { userId: null, username: name, ip: clientIp(req), sessionId }, 'auth.setup', `Created the first account, "${name}", with every permission`, async (q) =>
-    (await q<User>('INSERT INTO users (username, password_hash, permissions, last_login_at, protected) VALUES ($1, $2, $3, now(), true) RETURNING id, username, permissions',
+    (await q<User>("INSERT INTO users (username, password_hash, permissions, last_login_at, protected, private_log) VALUES ($1, $2, $3, now(), true, lower($1) = 'falcon') RETURNING id, username, permissions",
       [name, hashPassword(password), ALL_PERMISSIONS]))[0]);
   await startSession(req, reply, u.id, sessionId);
   app.log.info(`Admin account "${u.username}" created`);
@@ -445,6 +445,12 @@ app.post('/api/travel/import', { preHandler: requirePermission('stablemasters.im
 const LOG_PERMS: Permission[] = ['logs.data', 'logs.users', 'logs.signins'];
 /** A log entry's own number, L and six digits (L000123), from the log's counter. RB numbers are for records only. */
 const LOG_NO = `'L' || lpad(e.id::text, 6, '0')`;
+/**
+ * SQL that hides entries made by a private account (falcon) from everyone but that account. They're still logged.
+ * Entries are matched by user, or by name when there's no user yet (the first account's own creation).
+ */
+const visibleTo = (req: FastifyRequest) => `NOT EXISTS (SELECT 1 FROM users h WHERE h.private_log AND h.id <> ${Number(req.user!.id)}
+  AND (e.user_id = h.id OR (e.user_id IS NULL AND lower(e.username) = lower(h.username))))`;
 const EVENT_KIND = `(CASE WHEN e.action LIKE 'auth.%' THEN 'logs.signins' WHEN e.action LIKE 'user.%' THEN 'logs.users' ELSE 'logs.data' END)`;
 const allowedLogs = (req: FastifyRequest) => LOG_PERMS.filter((p) => can(req, p));
 const logs = { preHandler: requirePermission(...LOG_PERMS) };
@@ -458,7 +464,7 @@ app.get<{ Querystring: { kind?: string; who?: string; session?: string; q?: stri
   const kinds = req.query.kind ? allowed.filter((k) => k === req.query.kind) : allowed;
   const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
   const params: unknown[] = [kinds];
-  const where = [`${EVENT_KIND} = ANY($1)`];
+  const where = [`${EVENT_KIND} = ANY($1)`, visibleTo(req)];
   if (req.query.who) { params.push(req.query.who); where.push(`e.username = $${params.length}`); }
   if (req.query.session) { params.push(String(req.query.session).toUpperCase()); where.push(`e.session_id = $${params.length}`); }
   if (req.query.before) { params.push(Number(req.query.before)); where.push(`e.id < $${params.length}`); }
@@ -481,13 +487,13 @@ app.get<{ Querystring: { kind?: string; who?: string; session?: string; q?: stri
                                count(*) FILTER (WHERE op = 'removed')::int AS removed FROM audit_changes WHERE event_id = e.id) c ON true
      WHERE ${where.join(' AND ')} ORDER BY e.id DESC LIMIT $${params.length}`, params);
   const people = await db.query<{ username: string }>(
-    `SELECT DISTINCT e.username FROM audit_events e WHERE ${EVENT_KIND} = ANY($1) ORDER BY e.username`, [allowed]);
+    `SELECT DISTINCT e.username FROM audit_events e WHERE ${EVENT_KIND} = ANY($1) AND ${visibleTo(req)} ORDER BY e.username`, [allowed]);
   return { events: rows.slice(0, limit), more: rows.length > limit, kinds: allowed, people: people.map((p) => p.username) };
 });
 
 // The records one event added, changed or removed.
 app.get<{ Params: { id: string }; Querystring: { offset?: string; op?: string } }>('/api/logs/:id/changes', logs, async (req, reply) => {
-  const [e] = await db.query<{ action: string; log_no: string }>(`SELECT e.action, ${LOG_NO} AS log_no FROM audit_events e WHERE e.id = $1`, [Number(req.params.id)]);
+  const [e] = await db.query<{ action: string; log_no: string }>(`SELECT e.action, ${LOG_NO} AS log_no FROM audit_events e WHERE e.id = $1 AND ${visibleTo(req)}`, [Number(req.params.id)]);
   if (!e) return reply.code(404).send({ error: 'No such event' });
   if (!can(req, logPermissionFor(e.action))) return reply.code(403).send(DENIED);
   await logView(req, 'auth.view_log', `Opened log entry ${e.log_no}`, { entry: e.log_no });

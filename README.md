@@ -103,6 +103,9 @@ kept in the database for security but never shown in the log. Click a session ID
 box, to see everything that sign-in did, which tells apart several people using one account such as redbook. Your
 own session ID shows under your name at the bottom of the menu.
 
+**falcon's entries are private** (`users.private_log`): everything falcon does is logged as usual, but only falcon sees
+those entries. Everyone else's log leaves them out, along with falcon's name in the Who list, and refuses to open them.
+
 Open an entry to see each record it added, changed or removed, with the old and new values. Database triggers write the
 record changes, so a change made any other way (an app update, or SQL typed straight into the database) shows up too.
 The log can't be edited or deleted. Passwords never appear in it; a password change shows only as "(old) → (new)".
