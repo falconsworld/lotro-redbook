@@ -6,7 +6,7 @@ import cookie from '@fastify/cookie';
 import fstatic from '@fastify/static';
 import { migrate, openDb } from './db.js';
 import { hashPassword, newToken, verifyPassword } from './passwords.js';
-import { changeCounts, logged, type Actor } from './audit.js';
+import { changeCounts, logged, SYSTEM, type Actor } from './audit.js';
 import { ALL_PERMISSIONS, cleanPermissions, logPermissionFor, PERMISSIONS, type Permission } from './permissions.js';
 import { importTravel, replaceTravel, validateTravel, type TravelData } from './seed.js';
 
@@ -23,6 +23,9 @@ const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true';
 const db = await openDb();
 await migrate(db);
 await db.query('DELETE FROM sessions WHERE expires_at < now()');
+// Protected accounts always hold every permission, including ones added since the last start.
+await logged(db, SYSTEM, 'system.update', 'Gave protected accounts every permission', (q) =>
+  q('UPDATE users SET permissions = $1 WHERE protected AND NOT (permissions @> $1 AND permissions <@ $1)', [ALL_PERMISSIONS]));
 await importTravel(db, (m) => console.log(m));
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, trustProxy: true });
@@ -75,7 +78,8 @@ async function startSession(reply: FastifyReply, userId: number) {
   await db.query(`INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, now() + interval '${SESSION_DAYS} days')`, [token, userId]);
   reply.setCookie(COOKIE, token, { path: '/', httpOnly: true, sameSite: 'lax', secure: COOKIE_SECURE, maxAge: SESSION_DAYS * 86400 });
 }
-const userCount = async () => (await db.query<{ n: number }>('SELECT count(*)::int AS n FROM users'))[0].n;
+// The built-in redbook account doesn't count: a new install still asks for the owner's account first.
+const userCount = async () => (await db.query<{ n: number }>('SELECT count(*)::int AS n FROM users WHERE NOT password_exempt'))[0].n;
 
 app.get('/api/health', async () => ({ ok: true, version: VERSION }));
 /** Whether people may ask for an account from the sign-in page. */
@@ -97,8 +101,9 @@ app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', as
   const { username, password } = req.body ?? ({} as any);
   if (!username?.trim() || !password || password.length < 8) return reply.code(400).send({ error: 'Pick a username and a password of at least 8 characters' });
   const name = username.trim();
+  // The first account is the owner's, so it's protected like falcon's.
   const u = await logged(db, { userId: null, username: name, ip: clientIp(req) }, 'auth.setup', `Created the first account, "${name}", with every permission`, async (q) =>
-    (await q<User>('INSERT INTO users (username, password_hash, permissions, last_login_at) VALUES ($1, $2, $3, now()) RETURNING id, username, permissions',
+    (await q<User>('INSERT INTO users (username, password_hash, permissions, last_login_at, protected) VALUES ($1, $2, $3, now(), true) RETURNING id, username, permissions',
       [name, hashPassword(password), ALL_PERMISSIONS]))[0]);
   await startSession(reply, u.id);
   app.log.info(`Admin account "${u.username}" created`);
@@ -141,11 +146,14 @@ app.post('/api/auth/logout', async (req, reply) => {
   return { ok: true };
 });
 
+/** Passwords need 8 characters, except on the one account marked password_exempt (redbook), which needs one. */
+const minPassword = (exempt: boolean) => (exempt ? 1 : 8);
+
 // Anyone signed in can change their own password; no permission needed.
 app.post<{ Body: { current: string; next: string } }>('/api/auth/password', async (req, reply) => {
-  const [u] = await db.query<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = $1', [req.user!.id]);
+  const [u] = await db.query<{ password_hash: string; password_exempt: boolean }>('SELECT password_hash, password_exempt FROM users WHERE id = $1', [req.user!.id]);
   if (!verifyPassword(req.body?.current ?? '', u.password_hash)) return reply.code(400).send({ error: 'Current password is wrong' });
-  if ((req.body?.next ?? '').length < 8) return reply.code(400).send({ error: 'New password needs at least 8 characters' });
+  if ((req.body?.next ?? '').length < minPassword(u.password_exempt)) return reply.code(400).send({ error: 'New password needs at least 8 characters' });
   await logged(db, actor(req), 'auth.password', 'Changed their own password', async (q) => {
     await q('UPDATE users SET password_hash = $2 WHERE id = $1', [req.user!.id, hashPassword(req.body.next)]);
     await q('DELETE FROM sessions WHERE user_id = $1 AND token <> $2', [req.user!.id, req.cookies[COOKIE]]);
@@ -156,7 +164,7 @@ app.post<{ Body: { current: string; next: string } }>('/api/auth/password', asyn
 // ---- Users and permissions (Admin page) ---------------------------------------
 // Each action has its own permission; seeing the list needs any one of them.
 const USER_PERMS: Permission[] = ['users.view', 'users.add', 'users.approve', 'users.rename', 'users.password', 'users.disable', 'users.delete', 'users.permissions'];
-const USER_COLUMNS = 'id, rb_id AS "rbId", username, permissions, disabled, created_at, last_login_at, status, request_note AS "requestNote", requested_at AS "requestedAt"';
+const USER_COLUMNS = 'id, rb_id AS "rbId", username, permissions, disabled, protected, created_at, last_login_at, status, request_note AS "requestNote", requested_at AS "requestedAt"';
 
 /** Enabled accounts that can set permissions, other than `exceptId`: there must always be at least one. */
 const otherAdmins = async (exceptId: number) => (await db.query<{ n: number }>(
@@ -192,11 +200,14 @@ app.post<{ Body: { username: string; password: string; permissions: string[] } }
 app.patch<{ Params: { id: string }; Body: { username?: string; permissions?: string[]; disabled?: boolean; password?: string } }>(
   '/api/users/:id', { preHandler: requirePermission('users.rename', 'users.password', 'users.disable', 'users.permissions') }, async (req, reply) => {
     const id = Number(req.params.id);
-    const [target] = await db.query<{ id: number; username: string; permissions: string[]; disabled: boolean }>(
-      'SELECT id, username, permissions, disabled FROM users WHERE id = $1', [id]);
+    const [target] = await db.query<{ id: number; username: string; permissions: string[]; disabled: boolean; protected: boolean; password_exempt: boolean }>(
+      'SELECT id, username, permissions, disabled, protected, password_exempt FROM users WHERE id = $1', [id]);
     if (!target) return reply.code(404).send({ error: 'No such user' });
     const b = req.body ?? {};
     const self = id === req.user!.id;
+    // A protected account keeps every permission, and only its owner can rename it or change its password.
+    if (target.protected && (b.permissions !== undefined || b.disabled !== undefined || (!self && (b.username !== undefined || b.password !== undefined))))
+      return reply.code(403).send({ error: `${target.username} is a protected account: nobody can change it` });
     // Each kind of change needs its own permission.
     if (b.username !== undefined && !can(req, 'users.rename')) return reply.code(403).send({ error: "You don't have permission to rename users" });
     if (b.password !== undefined && !can(req, 'users.password')) return reply.code(403).send({ error: "You don't have permission to reset passwords" });
@@ -217,7 +228,7 @@ app.patch<{ Params: { id: string }; Body: { username?: string; permissions?: str
       if (username.toLowerCase() !== target.username.toLowerCase() && (await usernameTaken(username)))
         return reply.code(409).send({ error: `There's already a user called "${username}"` });
     }
-    if (b.password !== undefined && String(b.password).length < 8) return reply.code(400).send({ error: 'The password needs at least 8 characters' });
+    if (b.password !== undefined && String(b.password).length < minPassword(target.password_exempt)) return reply.code(400).send({ error: 'The password needs at least 8 characters' });
 
     const what = [username !== undefined && username !== target.username && `renamed to "${username}"`, b.password && 'new password',
       typeof b.disabled === 'boolean' && b.disabled !== target.disabled && (b.disabled ? 'turned off' : 'turned on'),
@@ -242,8 +253,9 @@ app.patch<{ Params: { id: string }; Body: { username?: string; permissions?: str
 app.delete<{ Params: { id: string } }>('/api/users/:id', { preHandler: requirePermission('users.delete') }, async (req, reply) => {
   const id = Number(req.params.id);
   if (id === req.user!.id) return reply.code(400).send({ error: "You can't delete your own account" });
-  const [target] = await db.query<{ username: string; permissions: string[]; disabled: boolean }>('SELECT username, permissions, disabled FROM users WHERE id = $1', [id]);
+  const [target] = await db.query<{ username: string; permissions: string[]; disabled: boolean; protected: boolean }>('SELECT username, permissions, disabled, protected FROM users WHERE id = $1', [id]);
   if (!target) return reply.code(404).send({ error: 'No such user' });
+  if (target.protected) return reply.code(403).send({ error: `${target.username} is a protected account and can't be deleted` });
   if (target.permissions.includes('users.permissions') && !target.disabled && (await otherAdmins(id)) === 0)
     return reply.code(400).send({ error: NO_LOCKOUT });
   await logged(db, actor(req), 'user.delete', `Deleted user "${target.username}"`, (q) => q('DELETE FROM users WHERE id = $1', [id]));

@@ -1,12 +1,12 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Inbox, Pencil, Plus, Trash2, Users, X } from 'lucide-react';
+import { Check, Inbox, Lock, Pencil, Plus, Trash2, Users, X } from 'lucide-react';
 import { api, ago, cn } from '../lib';
 import { Badge, Button, Card, Checkbox, Dialog, Field, Input } from '../ui';
 import type { Me } from '../App';
 
 interface PermissionInfo { key: string; group: string; short: string; label: string; description: string }
 interface UserRow {
-  id: number; rbId: string; username: string; permissions: string[]; disabled: boolean; created_at: string; last_login_at: string | null;
+  id: number; rbId: string; username: string; permissions: string[]; disabled: boolean; protected?: boolean; created_at: string; last_login_at: string | null;
   status?: string; requestNote?: string | null; requestedAt?: string | null;
 }
 
@@ -33,6 +33,7 @@ export default function UserMaintenance({ me, onRequestsChanged }: { me: Me; onR
   const [registration, setRegistration] = useState(true);
   const [defaults, setDefaults] = useState<string[]>([]);
   const [approving, setApproving] = useState<UserRow | null>(null);
+  const [deleting, setDeleting] = useState<UserRow | null>(null);
   const groups = useMemo(() => grouped(perms), [perms]);
   const canEdit = ['users.rename', 'users.password', 'users.disable', 'users.delete'].some(has);
 
@@ -161,6 +162,7 @@ export default function UserMaintenance({ me, onRequestsChanged }: { me: Me; onR
           <tbody>
             {users?.map((u) => {
               const self = u.id === me.id;
+              const guarded = !!u.protected; // keeps every permission; only its owner can rename it or change its password
               return (
                 <tr key={u.id} className={cn('border-b last:border-0', u.disabled && 'opacity-60')}>
                   <td className="px-4 py-3">
@@ -168,18 +170,19 @@ export default function UserMaintenance({ me, onRequestsChanged }: { me: Me; onR
                       {u.username}
                       {self && <Badge tone="gold">You</Badge>}
                       {u.disabled && <Badge tone="destructive">Off</Badge>}
+                      {guarded && <span title="Protected account: it keeps every permission, and nobody can turn it off, delete it, or change it for its owner"><Lock className="size-3.5 text-gold" aria-label="Protected" /></span>}
                     </div>
                     <div className="font-mono text-xs text-muted-foreground">{u.rbId}</div>
                   </td>
                   {groups.map(([g, list]) => (
                     <Fragment key={g}>
                       {list.map((p, i) => {
-                        const locked = !has('users.permissions') || (self && p.key === 'users.permissions');
+                        const locked = guarded || !has('users.permissions') || (self && p.key === 'users.permissions');
                         return (
                           <td key={p.key} className={cn('px-2 py-3 text-center', i === 0 && 'border-l')}>
                             <Checkbox checked={u.permissions.includes(p.key)} onChange={(on) => toggle(u, p.key, on)} disabled={locked}
                               label={`${p.label} for ${u.username}`}
-                              title={!has('users.permissions') ? "You don't have Set permissions" : self && p.key === 'users.permissions' ? "You can't take away your own Set permissions" : p.description} />
+                              title={guarded ? `${u.username} is a protected account: nobody can change its permissions` : !has('users.permissions') ? "You don't have Set permissions" : self && p.key === 'users.permissions' ? "You can't take away your own Set permissions" : p.description} />
                           </td>
                         );
                       })}
@@ -187,10 +190,14 @@ export default function UserMaintenance({ me, onRequestsChanged }: { me: Me; onR
                   ))}
                   <td className="border-l px-4 py-3 whitespace-nowrap text-muted-foreground">{u.last_login_at ? ago(u.last_login_at) : 'Never'}</td>
                   <td className="px-3 py-3 text-right whitespace-nowrap">
-                    {has('users.permissions') && (
+                    {has('users.permissions') && !guarded && (
                       <GroupMenu groups={groups} user={u} onToggle={toggleGroup} />
                     )}
-                    {canEdit && <Button variant="ghost" size="sm" onClick={() => setEditing(u)}><Pencil className="size-3.5" />Edit</Button>}
+                    {canEdit && (!guarded || self) && <Button variant="ghost" size="sm" onClick={() => setEditing(u)}><Pencil className="size-3.5" />Edit</Button>}
+                    {has('users.delete') && !self && !guarded && (
+                      <Button variant="ghost" size="sm" className="text-destructive hover:bg-destructive/10 hover:text-destructive" title={`Delete ${u.username}`}
+                        aria-label={`Delete ${u.username}`} onClick={() => setDeleting(u)}><Trash2 className="size-3.5" /></Button>
+                    )}
                   </td>
                 </tr>
               );
@@ -225,12 +232,37 @@ export default function UserMaintenance({ me, onRequestsChanged }: { me: Me; onR
             say(`Approved ${u.username}`);
           }} />
       )}
+      {deleting && (
+        <DeleteUser user={deleting} onClose={() => setDeleting(null)}
+          onDeleted={(u) => { setUsers((l) => l?.filter((x) => x.id !== u.id) ?? null); setDeleting(null); say(`Deleted ${u.username}`); }} />
+      )}
       {editing && (
         <EditUser user={editing} self={editing.id === me.id} has={has} onClose={() => setEditing(null)}
           onSaved={(u) => { replace(u); setEditing(null); say(`Saved ${u.username}`); }}
           onDeleted={(u) => { setUsers((l) => l?.filter((x) => x.id !== u.id) ?? null); setEditing(null); say(`Deleted ${u.username}`); }} />
       )}
     </div>
+  );
+}
+
+/** Confirms deleting an account. Their past changes stay in the Activity log under their name. */
+function DeleteUser({ user, onClose, onDeleted }: { user: UserRow; onClose: () => void; onDeleted: (u: UserRow) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function remove() {
+    setBusy(true); setError(null);
+    try { await api(`/users/${user.id}`, { method: 'DELETE' }); onDeleted(user); } catch (err) { setError((err as Error).message); setBusy(false); }
+  }
+  return (
+    <Dialog open onClose={onClose} title={`Delete ${user.username}?`} description={user.rbId}
+      footer={<><Button variant="outline" onClick={onClose}>Keep</Button>
+        <Button className="bg-destructive hover:bg-destructive/90" loading={busy} onClick={remove}><Trash2 className="size-4" />Delete user</Button></>}>
+      <div className="grid gap-3 text-sm">
+        <p>This removes the account for good: <span className="font-medium">{user.username}</span> can't sign in again, and the username becomes free.
+          What they changed stays in the Activity log. To stop them signing in for now, turn the account off in Edit instead.</p>
+        {error && <p className="text-destructive">{error}</p>}
+      </div>
+    </Dialog>
   );
 }
 

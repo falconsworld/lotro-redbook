@@ -116,6 +116,19 @@ gets locked out.
 To add a permission, add a line to `server/src/permissions.ts` with its group, and protect the route with
 `{ preHandler: requirePermission('area.action') }`. To log what a route changes, wrap it in `logged(db, actor(req), ...)`.
 
+### Protected accounts
+
+Two accounts are protected: **falcon** (the owner) and **redbook**, and on a new install, the first account created.
+A protected account always has every permission, including ones added later (the server fills them in at each
+start). Nobody can change its permissions, turn it off or delete it, and only the account itself can change its
+username or password. User Maintenance shows a lock beside it. Only the database can mark or unmark one
+(`users.protected`).
+
+**redbook** is a shared account created by migration `012`, with the password `redbook`. It's the only account allowed
+a password shorter than 8 characters (`users.password_exempt`). The site is public, so anyone who guesses redbook's
+password gets every permission, and nobody can turn the account off from the site. To take its access away, run
+`UPDATE users SET protected = false, password_exempt = false, disabled = true WHERE username = 'redbook';` against the database.
+
 ### Access requests
 
 People without an account can click **Request access** on the sign-in page. They choose a username and password and
